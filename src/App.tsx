@@ -25,7 +25,7 @@ import {
 } from './utils/salesDayUtils';
 import {
   getActiveExperiencePromptText,
-  evaluateMatchOutcomeAndExtractLesson,
+  buildPostMatchReview,
   savePostMatchReview,
   getPostMatchReviews,
 } from './utils/experienceStore';
@@ -37,7 +37,7 @@ const BatchMatrixDashboard = lazy(() => import('./components/BatchMatrixDashboar
 const ReviewEvolutionView = lazy(() => import('./components/ReviewEvolutionView').then((m) => ({ default: m.ReviewEvolutionView })));
 const ModelKnowledgeBase = lazy(() => import('./components/ModelKnowledgeBase').then((m) => ({ default: m.ModelKnowledgeBase })));
 
-import { createQueueWriter, QUEUE_STORAGE_KEY } from './utils/queuePersistence';
+import { createQueueWriter, isQuotaExceededError, QUEUE_STORAGE_KEY } from './utils/queuePersistence';
 import { hasVerifiedSnapshot, sealQueuePrediction, snapshotKickoff } from './utils/predictionSnapshot';
 const WORKSPACE_BACKUP_KEY = 'fortune_actuary_user_workspace';
 const MATCH_STORAGE_KEY = 'fortune_actuary_current_match_v2';
@@ -366,15 +366,37 @@ export default function App() {
       }
     };
     persistQueueRef.current = persist;
+    const writeQueue = async () => {
+      // Serialize the version check and write across localhost tabs.
+      if (navigator.locks) await navigator.locks.request(QUEUE_STORAGE_KEY, persist);
+      else persist();
+    };
     const flush = async () => {
       if (!writer.isDirty(latestQueueRef.current)) return;
       try {
-        // Serialize the version check and write across localhost tabs.
-        if (navigator.locks) await navigator.locks.request(QUEUE_STORAGE_KEY, persist);
-        else persist();
+        await writeQueue();
       } catch (error) {
-        setStorageWarning(error instanceof Error && error.name === 'Error' ? error.message :
-          '队列未保存，请导出本页备份并检查浏览器存储空间。');
+        let failure = error;
+        if (isQuotaExceededError(error)) {
+          // The review archive used to fill localStorage with megabytes of plain
+          // JSON. Reclaim duplicate backups and compact a legacy archive, then
+          // retry the same write instead of losing the queue change.
+          try { localStorage.removeItem(WORKSPACE_BACKUP_KEY); } catch { /* ignore */ }
+          try { getPostMatchReviews(); } catch { /* ignore */ }
+          try {
+            await writeQueue();
+            return;
+          } catch (retryError) {
+            failure = retryError;
+          }
+        }
+        if (isQuotaExceededError(failure)) {
+          setStorageWarning('队列未保存：浏览器本地存储空间已满。请先导出本页备份，清理浏览器存储空间后重试。');
+        } else if (failure instanceof Error && failure.name === 'Error' && failure.message) {
+          setStorageWarning(failure.message);
+        } else {
+          setStorageWarning('队列未保存，请导出本页备份并检查浏览器存储空间。');
+        }
       }
     };
     void flush();
@@ -993,13 +1015,12 @@ export default function App() {
 
     const sealed = sealQueuePrediction(targetItem, Date.now());
     const rep = sealed.report || generateActuarialRuleReport(sealed.data);
-    let review = evaluateMatchOutcomeAndExtractLesson(
+    let review = buildPostMatchReview(
       targetItem.data,
       rep,
       homeScore,
       awayScore,
       incidents,
-      false,
       targetItem.review?.salesDateOverride || targetItem.review?.salesDate,
       targetItem.timestamp,
       targetItem.review,
@@ -1379,4 +1400,3 @@ export default function App() {
     </div>
   );
 }
-

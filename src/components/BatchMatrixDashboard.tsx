@@ -58,7 +58,7 @@ import {
 } from '../types/fortuneActuary';
 import { generateActuarialRuleReport, compareEarlyVsLateConfidence } from '../utils/actuaryEngine';
 import { PRESET_CASES } from '../utils/presetCases';
-import { saveParlayReview, evaluateParlaySettlement, getPostMatchReviews } from '../utils/experienceStore';
+import { saveParlayReview } from '../utils/experienceStore';
 import { calculateSalesDate, parseKickoffDetails, isMatchBeforeOrAtCutoff, getSalesDayMinuteOffset } from '../utils/salesDayUtils';
 import { parseQueueBackup } from '../utils/importValidation';
 import { MarkdownView } from './MarkdownView';
@@ -878,8 +878,11 @@ export const BatchMatrixDashboard: React.FC<BatchMatrixDashboardProps> = ({
       settlementStatus: 'PENDING',
     };
 
-    const evaluated = evaluateParlaySettlement(newRecord, getPostMatchReviews());
-    saveParlayReview(evaluated);
+    if (!saveParlayReview(newRecord)) {
+      setArchivedParlayToast('归档失败，请检查浏览器存储空间和战报格式。');
+      setTimeout(() => setArchivedParlayToast(null), 3500);
+      return;
+    }
     setArchivedParlayToast(`已成功固化归档至【2串1 稳胆复盘历史战报】（销售日：${salesDate}）！`);
     setTimeout(() => setArchivedParlayToast(null), 3500);
   };

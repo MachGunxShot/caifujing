@@ -8,6 +8,7 @@ import {
   savePostMatchReview,
 } from '../src/utils/experienceStore';
 import { PRESET_CASES } from '../src/utils/presetCases';
+import { decodeArchiveJson } from '../src/utils/archiveCodec';
 
 // A disposable browser archive: these tests never touch the user's browser data.
 const archive = new Map<string, string>();
@@ -87,7 +88,7 @@ test('one invalid archive row does not hide or overwrite valid history on the ne
   assert.deepEqual(getPostMatchReviews().map(r => r.id), ['original']);
   assert.equal(savePostMatchReview(next), true);
   assert.deepEqual(getPostMatchReviews().map(r => r.id), ['another', 'original']);
-  const rows = JSON.parse(memoryStorage.getItem(REVIEWS_KEY)!);
+  const rows = JSON.parse(decodeArchiveJson(memoryStorage.getItem(REVIEWS_KEY)!));
   assert.deepEqual(rows.slice(-2), [null, broken]);
 });
 
@@ -117,7 +118,7 @@ test('winning the match by two on a 2.25 line correctly describes both sides of 
     assert.equal(repaired.evolvedRuleContent, review.evolvedRuleContent);
     assert.equal(repaired.evolvedRuleTitle, review.evolvedRuleTitle);
     assert.deepEqual(repaired.priorReport, JSON.parse(JSON.stringify(report)));
-    assert.equal(JSON.parse(memoryStorage.getItem(REVIEWS_KEY)!)[0].evolvedRuleContent, review.evolvedRuleContent);
+    assert.equal(JSON.parse(decodeArchiveJson(memoryStorage.getItem(REVIEWS_KEY)!))[0].evolvedRuleContent, review.evolvedRuleContent);
     memoryStorage.setItem(REVIEWS_KEY, JSON.stringify([{ ...legacy, evolvedRuleContent: '人工复盘笔记' }]));
     assert.equal(getPostMatchReviews()[0].evolvedRuleContent, '人工复盘笔记');
   }

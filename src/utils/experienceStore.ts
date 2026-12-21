@@ -10,7 +10,8 @@ import {
   ParlayMatchSnapshot,
 } from '../types/fortuneActuary';
 import { parseHandicapValue, parseOverUnderValue } from './actuaryEngine';
-import { calculateSalesDate, calibrateReviewSalesDate, getReviewSalesInfo, matchTeamsFuzzy } from './salesDayUtils';
+import { calculateSalesDate, calibrateReviewSalesDate, getReviewSalesInfo, hasExplicitKickoffDate, matchTeamsFuzzy } from './salesDayUtils';
+import { decodeArchiveJson, encodeArchiveJson, isCompressedArchive } from './archiveCodec';
 
 const RULES_STORAGE_KEY = 'fortune_actuary_evolved_rules_v1';
 const REVIEWS_STORAGE_KEY = 'fortune_actuary_reviews_v1';
@@ -373,6 +374,11 @@ export function saveExperienceRules(rules: EvolvedExperienceRule[]): void {
  */
 export function addOrUpdateExperienceRule(rule: EvolvedExperienceRule): void {
   const rules = getExperienceRules();
+  mergeExperienceRule(rules, rule);
+  saveExperienceRules(rules);
+}
+
+function mergeExperienceRule(rules: EvolvedExperienceRule[], rule: EvolvedExperienceRule): void {
 
   // If rule is not an explicit user manual rule (i.e. It's an auto-generated match lesson),
   // directly consolidate into Master Core Rules!
@@ -392,7 +398,6 @@ export function addOrUpdateExperienceRule(rule: EvolvedExperienceRule): void {
           master.sourceMatch = parts.join(' / ');
         }
       }
-      saveExperienceRules(rules);
       return;
     }
   }
@@ -413,7 +418,6 @@ export function addOrUpdateExperienceRule(rule: EvolvedExperienceRule): void {
   } else {
     rules.push(rule);
   }
-  saveExperienceRules(rules);
 }
 
 /**
@@ -1575,7 +1579,7 @@ function calibrateStoredReview(rev: PostMatchReview) {
 function readReviewArchive(raw: string | null): ReviewArchive {
   if (raw === null) return { reviews: [], unreadable: [], changed: false };
   if (reviewsReadCache?.raw === raw) return JSON.parse(reviewsReadCache.json);
-  const rows = JSON.parse(raw);
+  const rows = JSON.parse(decodeArchiveJson(raw));
   if (!Array.isArray(rows)) throw new Error('复盘档案格式错误');
   const archive: ReviewArchive = { reviews: [], unreadable: [], changed: false };
   const seen = new Set<string>();
@@ -1598,10 +1602,28 @@ function readReviewArchive(raw: string | null): ReviewArchive {
   return archive;
 }
 
+function encodeStoredArchive(raw: string): string {
+  return isCompressedArchive(raw) ? raw : encodeArchiveJson(raw);
+}
+
+// Backups used to duplicate the full multi-megabyte JSON and push the origin over
+// its quota. Store a compact copy instead, and never let a backup failure abort
+// saving the authoritative archive.
+function backupReviewArchive(raw: string | null): void {
+  if (!raw) return;
+  try {
+    if (!localStorage.getItem(SALES_DAY_BACKUP_KEY)) {
+      localStorage.setItem(SALES_DAY_BACKUP_KEY, encodeStoredArchive(raw));
+    }
+  } catch (error) {
+    console.warn('Could not store review archive backup:', error);
+  }
+}
+
 // Keep unrecognized historical rows alongside the valid rows on every ordinary write.
 // Parsing must succeed before replacing an archive, even when the caller supplies its own list.
 function writeReviewArchive(reviews: PostMatchReview[], archive = readReviewArchive(localStorage.getItem(REVIEWS_STORAGE_KEY))) {
-  localStorage.setItem(REVIEWS_STORAGE_KEY, JSON.stringify([...reviews, ...archive.unreadable]));
+  localStorage.setItem(REVIEWS_STORAGE_KEY, encodeArchiveJson(JSON.stringify([...reviews, ...archive.unreadable])));
 }
 
 export function getPostMatchReviews(): PostMatchReview[] {
@@ -1609,10 +1631,13 @@ export function getPostMatchReviews(): PostMatchReview[] {
   try {
     const raw = localStorage.getItem(REVIEWS_STORAGE_KEY);
     const archive = readReviewArchive(raw);
-    if (archive.changed && raw !== null) {
+    // Compress legacy plain-JSON archives even when no field changed: the compact
+    // copy is several times smaller and frees the quota the batch queue needs.
+    if (raw !== null && (archive.changed || !isCompressedArchive(raw))) {
       try {
-        if (!localStorage.getItem(SALES_DAY_BACKUP_KEY)) localStorage.setItem(SALES_DAY_BACKUP_KEY, raw);
+        // Shrink the main archive first, then keep the original as a backup.
         writeReviewArchive(archive.reviews, archive);
+        backupReviewArchive(raw);
       } catch (error) {
         console.warn('Could not persist review migration:', error);
       }
@@ -1628,43 +1653,18 @@ export function getPostMatchReviews(): PostMatchReview[] {
  * Save a post-match review (Idempotent: updates existing review of the same match rather than creating duplicate)
  */
 export function savePostMatchReview(review: PostMatchReview): boolean {
+  return savePostMatchReviews([review]);
+}
+
+export function savePostMatchReviews(batch: PostMatchReview[]): boolean {
   try {
     if (typeof localStorage === 'undefined') return false;
-    const calReview = calibrateReviewSalesDate(review);
     const currentRaw = localStorage.getItem(REVIEWS_STORAGE_KEY);
     const archive = readReviewArchive(currentRaw);
     const reviews = archive.reviews;
-    const targetKey = reviewMatchKey(calReview);
-    const existingIdx = reviews.findIndex(
-      (r) => r.id === calReview.id || reviewMatchKey(r) === targetKey
-    );
-
-    if (currentRaw && !localStorage.getItem(SALES_DAY_BACKUP_KEY)) {
-      localStorage.setItem(SALES_DAY_BACKUP_KEY, currentRaw);
-    }
-
-    if (existingIdx >= 0) {
-      const existing = reviews[existingIdx];
-      const override = calReview.salesDateOverride !== undefined ? calReview.salesDateOverride : existing.salesDateOverride;
-      reviews[existingIdx] = {
-        ...calReview,
-        ...(existing.predictionSnapshot ? {
-          predictionSnapshot: existing.predictionSnapshot, matchData: existing.matchData, priorReport: existing.priorReport,
-        } : {}),
-        id: existing.id, // preserve ID
-        salesDateOverride: override,
-        salesDate: override || calReview.salesDate,
-        reviewTimestamp: calReview.reviewTimestamp || existing.reviewTimestamp || Date.now(),
-      };
-      if (existing.predictionSnapshot) {
-        const next = reviews[existingIdx];
-        next.outcomeEvaluation.scoreHit = next.priorReport.decision.predictedScores.includes(next.actualScore);
-        reviews[existingIdx] = calibrateStoredReview(next).review;
-      }
-    } else {
-      reviews.unshift(calReview);
-    }
+    for (const review of batch) mergeReview(reviews, review);
     writeReviewArchive(reviews, archive);
+    backupReviewArchive(currentRaw);
     return true;
   } catch (e) {
     console.error('Error saving review:', e);
@@ -1672,6 +1672,36 @@ export function savePostMatchReview(review: PostMatchReview): boolean {
       queueMicrotask(() => window.dispatchEvent(new Event('fortune-review-save-error')));
     }
     return false;
+  }
+}
+
+function mergeReview(reviews: PostMatchReview[], review: PostMatchReview) {
+  const calReview = calibrateReviewSalesDate(review);
+  const targetKey = reviewMatchKey(calReview);
+  const existingIdx = reviews.findIndex(
+    (r) => r.id === calReview.id || reviewMatchKey(r) === targetKey
+  );
+
+  if (existingIdx >= 0) {
+    const existing = reviews[existingIdx];
+    const override = calReview.salesDateOverride !== undefined ? calReview.salesDateOverride : existing.salesDateOverride;
+    reviews[existingIdx] = {
+      ...calReview,
+      ...(existing.predictionSnapshot ? {
+        predictionSnapshot: existing.predictionSnapshot, matchData: existing.matchData, priorReport: existing.priorReport,
+      } : {}),
+      id: existing.id, // preserve ID
+      salesDateOverride: override,
+      salesDate: override || calReview.salesDate,
+      reviewTimestamp: calReview.reviewTimestamp || existing.reviewTimestamp || Date.now(),
+    };
+    if (existing.predictionSnapshot) {
+      const next = reviews[existingIdx];
+      next.outcomeEvaluation.scoreHit = next.priorReport.decision.predictedScores.includes(next.actualScore);
+      reviews[existingIdx] = calibrateStoredReview(next).review;
+    }
+  } else {
+    reviews.unshift(calReview);
   }
 }
 
@@ -1724,10 +1754,14 @@ export function replacePostMatchReviews(reviews: PostMatchReview[]): boolean {
   try {
     if (typeof window === 'undefined' || typeof localStorage === 'undefined') return false;
     const existing = localStorage.getItem(REVIEWS_STORAGE_KEY);
-    if (existing) {
-      localStorage.setItem(`${REVIEWS_STORAGE_KEY}_backup`, existing);
-    }
     writeReviewArchive(reviews);
+    if (existing) {
+      try {
+        localStorage.setItem(`${REVIEWS_STORAGE_KEY}_backup`, encodeStoredArchive(existing));
+      } catch (error) {
+        console.warn('Could not store review archive backup:', error);
+      }
+    }
     return true;
   } catch (e) {
     console.error('Error replacing reviews:', e);
@@ -1742,19 +1776,33 @@ export function evaluateParlaySettlement(
   parlay: ParlayReviewRecord,
   allReviews: PostMatchReview[]
 ): ParlayReviewRecord {
-  const findReviewForMatch = (m: ParlayMatchSnapshot) => {
-    return allReviews.find((r) => {
-      const rHome = r.matchData?.matchInfo?.homeTeam || '';
-      const rAway = r.matchData?.matchInfo?.awayTeam || '';
-      return (
-        m.homeTeam &&
-        m.awayTeam &&
-        rHome &&
-        rAway &&
-        matchTeamsFuzzy(m.homeTeam, rHome) &&
-        matchTeamsFuzzy(m.awayTeam, rAway)
-      );
-    });
+  return settleParlay(parlay, indexReviewDays(allReviews));
+}
+
+export function indexReviewDays(reviews: PostMatchReview[]) {
+  const days = new Map<string, PostMatchReview[]>();
+  for (const review of reviews) {
+    const day = review.salesDateOverride || review.salesDate || getReviewSalesInfo(review).salesDate;
+    const group = days.get(day);
+    if (group) group.push(review);
+    else days.set(day, [review]);
+  }
+  return days;
+}
+
+function settleParlay(parlay: ParlayReviewRecord, days: Map<string, PostMatchReview[]>): ParlayReviewRecord {
+  const findReviewForMatch = (leg: ParlayMatchSnapshot) => {
+    // Dashboard picks can span two days. Extracted records follow the confirmed sales day.
+    const day = leg.matchId && hasExplicitKickoffDate(leg.matchTime)
+      ? calculateSalesDate(leg.matchTime).salesDate : parlay.salesDate;
+    const candidates = days.get(day || '') || [];
+    const exact = candidates.find(({ matchData }) =>
+      matchData.matchInfo.homeTeam === leg.homeTeam && matchData.matchInfo.awayTeam === leg.awayTeam);
+    if (exact) return exact;
+    const matches = candidates.filter(({ matchData }) =>
+      matchTeamsFuzzy(leg.homeTeam, matchData.matchInfo.homeTeam) &&
+      matchTeamsFuzzy(leg.awayTeam, matchData.matchInfo.awayTeam));
+    return matches.length === 1 ? matches[0] : undefined;
   };
 
   const rev1 = findReviewForMatch(parlay.match1);
@@ -1943,56 +1991,46 @@ export function evaluateParlaySettlement(
   };
 }
 
-/**
- * Retrieve saved 2-Pick Parlay review records, synchronized with latest individual match scores
- * Sorted descending by salesDate and createdAt (最新日期在前)
- */
-export function getParlayReviews(): ParlayReviewRecord[] {
+function newestParlayFirst(a: ParlayReviewRecord, b: ParlayReviewRecord) {
+  return (b.salesDate || '').localeCompare(a.salesDate || '') || (b.createdAt || 0) - (a.createdAt || 0);
+}
+
+function readParlays(): ParlayReviewRecord[] {
+  const raw = localStorage.getItem(PARLAY_REVIEWS_STORAGE_KEY);
+  const records = raw === null ? [] : JSON.parse(raw);
+  if (!Array.isArray(records)) throw new Error('2串1 档案格式错误');
+  return records;
+}
+
+export function getParlayReviews(reviews = getPostMatchReviews()): ParlayReviewRecord[] {
   try {
     if (typeof localStorage === 'undefined') return [];
-    const raw = localStorage.getItem(PARLAY_REVIEWS_STORAGE_KEY);
-    const stored: ParlayReviewRecord[] = raw ? JSON.parse(raw) : [];
-    const allMatchReviews = getPostMatchReviews();
-
-    const settledList = stored.map((p) => evaluateParlaySettlement(p, allMatchReviews));
-    // 严格按销售日倒序与创建时间倒序排序 (最新在前)
-    settledList.sort((a, b) => {
-      const dateA = a.salesDate || '';
-      const dateB = b.salesDate || '';
-      const dateCmp = dateB.localeCompare(dateA);
-      if (dateCmp !== 0) return dateCmp;
-      return (b.createdAt || 0) - (a.createdAt || 0);
-    });
-    return settledList;
-  } catch (e) {
-    console.error('Error loading parlay reviews:', e);
+    const days = indexReviewDays(reviews);
+    return readParlays().map(p => settleParlay(p, days)).sort(newestParlayFirst);
+  } catch (error) {
+    console.error('Error loading parlay reviews:', error);
     return [];
   }
 }
 
-/**
- * Save a 2-Pick Parlay review record (Idempotent: updates existing with same ID or salesDate)
- */
-export function saveParlayReview(record: ParlayReviewRecord): void {
+// Merge the complete batch before writing. Never replace an unreadable archive with an empty list.
+export function saveParlayReviews(records: ParlayReviewRecord[], reviews: PostMatchReview[]) {
+  const byDate = new Map(records.map(record => [record.salesDate || record.id, record]));
+  const ids = new Set(records.map(record => record.id));
+  const retained = readParlays().filter(p => !ids.has(p.id) && !byDate.has(p.salesDate || p.id));
+  const days = indexReviewDays(reviews);
+  const updated = [...retained, ...byDate.values()].map(p => settleParlay(p, days)).sort(newestParlayFirst);
+  localStorage.setItem(PARLAY_REVIEWS_STORAGE_KEY, JSON.stringify(updated));
+  return updated;
+}
+
+export function saveParlayReview(record: ParlayReviewRecord): boolean {
   try {
-    if (typeof localStorage === 'undefined') return;
-    const allMatchReviews = getPostMatchReviews();
-    const evaluated = evaluateParlaySettlement(record, allMatchReviews);
-    const existingList = getParlayReviews();
-
-    const idx = existingList.findIndex(
-      (p) => p.id === evaluated.id || (p.salesDate && p.salesDate === evaluated.salesDate)
-    );
-
-    if (idx >= 0) {
-      existingList[idx] = evaluated;
-    } else {
-      existingList.unshift(evaluated);
-    }
-
-    localStorage.setItem(PARLAY_REVIEWS_STORAGE_KEY, JSON.stringify(existingList));
-  } catch (e) {
-    console.error('Error saving parlay review:', e);
+    saveParlayReviews([record], getPostMatchReviews());
+    return true;
+  } catch (error) {
+    console.error('Error saving parlay review:', error);
+    return false;
   }
 }
 
@@ -2002,7 +2040,8 @@ export function saveParlayReview(record: ParlayReviewRecord): void {
 export function deleteParlayReview(id: string): ParlayReviewRecord[] {
   try {
     if (typeof window === 'undefined' || typeof localStorage === 'undefined') return [];
-    const updated = getParlayReviews().filter((p) => p.id !== id);
+    const days = indexReviewDays(getPostMatchReviews());
+    const updated = readParlays().filter(p => p.id !== id).map(p => settleParlay(p, days)).sort(newestParlayFirst);
     localStorage.setItem(PARLAY_REVIEWS_STORAGE_KEY, JSON.stringify(updated));
     return updated;
   } catch (e) {
@@ -2036,7 +2075,7 @@ export function autoExtractDailyParlayReviews(matchReviews: PostMatchReview[]): 
   for (const rev of matchReviews) {
     // Older archived predictions predate v4 and keep their original selection criteria.
     if (rev.priorReport?.decision?.coreEligible === false) continue;
-    const sDate = rev.salesDate || '常规归档';
+    const sDate = rev.salesDateOverride || rev.salesDate || getReviewSalesInfo(rev).salesDate;
     if (!groups.has(sDate)) {
       groups.set(sDate, []);
     }
@@ -2141,18 +2180,10 @@ export function autoExtractDailyParlayReviews(matchReviews: PostMatchReview[]): 
       summaryNote: '',
     };
 
-    generatedParlays.push(evaluateParlaySettlement(parlayRecord, matchReviews));
+    generatedParlays.push(evaluateParlaySettlement(parlayRecord, [m1, m2]));
   }
 
-  // 严格倒序排序：最新销售日与最新创建时间优先
-  generatedParlays.sort((a, b) => {
-    const dateA = a.salesDate || '';
-    const dateB = b.salesDate || '';
-    const dateCmp = dateB.localeCompare(dateA);
-    if (dateCmp !== 0) return dateCmp;
-    return (b.createdAt || 0) - (a.createdAt || 0);
-  });
-
+  generatedParlays.sort(newestParlayFirst);
   return generatedParlays;
 }
 
@@ -2379,6 +2410,44 @@ export function evaluateMatchOutcomeAndExtractLesson(
   existingReview?: PostMatchReview,
   predictionSnapshot?: PredictionSnapshot
 ): PostMatchReview {
+  const review = buildPostMatchReview(matchData, priorReport, actualHomeScore, actualAwayScore,
+    matchIncidents, preferredSalesDate, fallbackTimestamp, existingReview, predictionSnapshot);
+  if (savePostMatchReview(review) && persistToCoreRules) saveReviewLessons([review]);
+  return review;
+}
+
+export function saveReviewLessons(batch: PostMatchReview[]) {
+  const rules = getExperienceRules();
+  for (const review of batch) {
+    const { homeTeam, awayTeam, league } = review.matchData.matchInfo;
+    const safeHome = (homeTeam || 'Home').replace(/\s+/g, '_');
+    const safeAway = (awayTeam || 'Away').replace(/\s+/g, '_');
+    mergeExperienceRule(rules, {
+      id: `rule-${safeHome}-${safeAway}-${review.ruleCategory}`,
+      title: review.evolvedRuleTitle,
+      category: review.ruleCategory,
+      leagueScope: league || '全部联赛',
+      ruleContent: review.evolvedRuleContent,
+      sourceMatch: `${homeTeam} vs ${awayTeam} (完场: ${review.actualScore})`,
+      createdAt: new Date().toISOString().slice(0, 10),
+      isActive: true,
+      hitCount: review.outcomeEvaluation.modelVerified ? 1 : 0,
+    });
+  }
+  saveExperienceRules(rules);
+}
+
+export function buildPostMatchReview(
+  matchData: FullMatchData,
+  priorReport: AnalysisReportResult,
+  actualHomeScore: number,
+  actualAwayScore: number,
+  matchIncidents: string = '',
+  preferredSalesDate?: string,
+  fallbackTimestamp?: number,
+  existingReview?: PostMatchReview,
+  predictionSnapshot?: PredictionSnapshot
+): PostMatchReview {
   if (existingReview?.predictionSnapshot) {
     matchData = existingReview.matchData;
     priorReport = existingReview.priorReport;
@@ -2493,7 +2562,7 @@ export function evaluateMatchOutcomeAndExtractLesson(
   const salesInfo = calculateSalesDate(kickoffTime, effectiveTimestamp, preferredSalesDate);
 
   const review: PostMatchReview = {
-    id: existingReview?.id || `rev-${safeHome}-${safeAway}-${actualScoreStr}`,
+    id: existingReview?.id || `rev-${safeHome}-${safeAway}-${salesInfo.salesDate}-${actualScoreStr}`,
     matchData,
     priorReport,
     predictionSnapshot,
@@ -2524,25 +2593,5 @@ export function evaluateMatchOutcomeAndExtractLesson(
     ruleCategory: model,
   };
 
-  // Automatically save this review to history (idempotent)
-  savePostMatchReview(review);
-
-  // Only persist to core experience rules if explicitly requested (preventing runaway rule bloat)
-  if (persistToCoreRules) {
-    const newRule: EvolvedExperienceRule = {
-      id: `rule-${safeHome}-${safeAway}-${model}`,
-      title: evolvedRuleTitle,
-      category: model,
-      leagueScope: league || '全部联赛',
-      ruleContent: evolvedRuleContent,
-      sourceMatch: `${homeTeam} vs ${awayTeam} (完场: ${actualScoreStr})`,
-      createdAt: new Date().toISOString().slice(0, 10),
-      isActive: true,
-      hitCount: modelVerified ? 1 : 0,
-    };
-    addOrUpdateExperienceRule(newRule);
-  }
-
   return review;
 }
-

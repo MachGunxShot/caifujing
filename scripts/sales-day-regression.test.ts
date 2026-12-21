@@ -8,6 +8,7 @@ import {
   savePostMatchReview,
 } from '../src/utils/experienceStore';
 import { PRESET_CASES } from '../src/utils/presetCases';
+import { decodeArchiveJson } from '../src/utils/archiveCodec';
 import {
   calculateSalesDate,
   calibrateReviewSalesDate,
@@ -201,11 +202,11 @@ test('historical archive migration keeps distinct sales days and backs up origin
   const migrated = getPostMatchReviews();
   assert.equal(migrated.length, 2);
   assert.deepEqual(migrated.map(item => item.salesDate), ['2026-10-11', '2026-10-12']);
-  assert.equal(memoryStorage.getItem(BACKUP_KEY), original);
+  assert.equal(decodeArchiveJson(memoryStorage.getItem(BACKUP_KEY)!), original);
   const firstSaved = memoryStorage.getItem(REVIEWS_KEY);
   assert.deepEqual(getPostMatchReviews(), migrated);
   assert.equal(memoryStorage.getItem(REVIEWS_KEY), firstSaved);
-  assert.equal(memoryStorage.getItem(BACKUP_KEY), original);
+  assert.equal(decodeArchiveJson(memoryStorage.getItem(BACKUP_KEY)!), original);
 });
 
 test('saving the same teams and score on another sales day keeps both games', () => {

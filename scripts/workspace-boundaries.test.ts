@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { parseImageMatch, parseQueueBackup } from '../src/utils/importValidation';
-import { createQueueWriter, QUEUE_STORAGE_KEY } from '../src/utils/queuePersistence';
+import { createQueueWriter, isQuotaExceededError, QUEUE_STORAGE_KEY } from '../src/utils/queuePersistence';
 import { generateActuarialRuleReport, compareEarlyVsLateConfidence } from '../src/utils/actuaryEngine';
 import { PRESET_CASES } from '../src/utils/presetCases';
 import type { BatchMatchItem } from '../src/types/fortuneActuary';
@@ -62,4 +62,26 @@ test('a clean old tab and a dirty stale tab both preserve a newer saved queue', 
   assert.equal(current.save(storage, edited), null);
   current.save(storage, []);
   assert.equal(values.get(QUEUE_STORAGE_KEY), '[]');
+});
+
+test('a quota failure leaves the queue dirty so a retry after space is freed saves it', () => {
+  const values = new Map<string, string>();
+  let full = true;
+  const storage = {
+    getItem: (k: string) => values.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      if (full) throw new DOMException('Setting the value exceeded the quota', 'QuotaExceededError');
+      values.set(k, v);
+    },
+  };
+  const writer = createQueueWriter([], null);
+  const edited = [entry];
+  assert.throws(() => writer.save(storage, edited), (error: unknown) => isQuotaExceededError(error));
+  assert.equal(values.get(QUEUE_STORAGE_KEY), undefined);
+  assert.equal(writer.isDirty(edited), true);
+  full = false;
+  assert.equal(writer.save(storage, edited), JSON.stringify(edited));
+  assert.equal(values.get(QUEUE_STORAGE_KEY), JSON.stringify(edited));
+  assert.equal(writer.isDirty(edited), false);
+  assert.equal(isQuotaExceededError(new Error('unrelated')), false);
 });

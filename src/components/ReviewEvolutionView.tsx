@@ -46,7 +46,6 @@ import {
   AnalysisReportResult,
   PostMatchReview,
   EvolvedExperienceRule,
-  ParlayReviewRecord,
   ParlayMatchSnapshot,
 } from '../types/fortuneActuary';
 import {
@@ -60,7 +59,9 @@ import {
   importRulesFromMarkdown,
   importRulesSmart,
   getPostMatchReviews,
-  evaluateMatchOutcomeAndExtractLesson,
+  buildPostMatchReview,
+  savePostMatchReviews,
+  saveReviewLessons,
   boundaryHandicapLesson,
   deletePostMatchReview,
   clearAllPostMatchReviews,
@@ -73,11 +74,11 @@ import {
   repairInconsistentLanguageRules,
   syncAndPromoteReviewsToCoreRules,
   getParlayReviews,
-  saveParlayReview,
+  indexReviewDays,
+  saveParlayReviews,
   deleteParlayReview,
   clearAllParlayReviews,
   autoExtractDailyParlayReviews,
-  evaluateParlaySettlement,
   evaluateSingleHandicapOutcome,
 } from '../utils/experienceStore';
 import { displayRate, euroStatistics, settleEuroReview } from '../utils/euroStatistics';
@@ -130,11 +131,13 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<'review' | 'rules' | 'history' | 'parlays'>('review');
   const [rules, setRules] = useState<EvolvedExperienceRule[]>(() => getExperienceRules());
-  const [reviews, setReviews] = useState<PostMatchReview[]>(() => getPostMatchReviews());
-  const [parlayReviews, setParlayReviews] = useState<ParlayReviewRecord[]>(() => {
-    const revs = getPostMatchReviews();
-    return getParlayReviews().map((p) => evaluateParlaySettlement(p, revs));
-  });
+  const [reviews, setReviewRows] = useState<PostMatchReview[]>(() => getPostMatchReviews());
+  const [parlayReviews, setParlayReviews] = useState(() => getParlayReviews(reviews));
+  const setReviews = (rows: PostMatchReview[]) => {
+    setReviewRows(rows);
+    setParlayReviews(getParlayReviews(rows));
+  };
+  const [parlayLimit, setParlayLimit] = useState(20);
   const [parlayFilterStatus, setParlayFilterStatus] = useState<string>('ALL');
   const [isExtractingParlays, setIsExtractingParlays] = useState(false);
   const [parlayActionToast, setParlayActionToast] = useState<string | null>(null);
@@ -355,13 +358,16 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
   const handleAutoExtractParlays = () => {
     setIsExtractingParlays(true);
     try {
-      const extracted = autoExtractDailyParlayReviews(reviews);
-      const evaluated = extracted.map((p) => evaluateParlaySettlement(p, reviews));
-      evaluated.forEach((p) => saveParlayReview(p));
-      const allParlays = getParlayReviews().map((p) => evaluateParlaySettlement(p, reviews));
-      setParlayReviews(allParlays);
+      const current = getPostMatchReviews();
+      const extracted = autoExtractDailyParlayReviews(current);
+      const updated = saveParlayReviews(extracted, current);
+      setReviewRows(current);
+      setParlayReviews(updated);
+      setParlayLimit(20);
       setParlayActionToast(`⚡ 智能萃取完成：已根据历史销售日稳胆阵容萃取并生成 ${extracted.length} 期 2串1 战报！`);
       setTimeout(() => setParlayActionToast(null), 6000);
+    } catch {
+      setParlayActionToast('萃取未保存，请检查浏览器存储空间和战报格式。');
     } finally {
       setIsExtractingParlays(false);
     }
@@ -369,13 +375,15 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
 
   // Re-evaluate all parlays
   const handleRefreshParlaySettlements = () => {
-    const currentRevs = getPostMatchReviews();
-    const currentParlays = getParlayReviews();
-    const updated = currentParlays.map((p) => evaluateParlaySettlement(p, currentRevs));
-    updated.forEach((p) => saveParlayReview(p));
-    setParlayReviews(updated);
-    setParlayActionToast('🔄 全量 2串1 方案赛果精算已刷新！');
-    setTimeout(() => setParlayActionToast(null), 4000);
+    try {
+      const current = getPostMatchReviews();
+      setParlayReviews(saveParlayReviews([], current));
+      setReviewRows(current);
+      setParlayActionToast('🔄 全量 2串1 方案赛果精算已刷新！');
+      setTimeout(() => setParlayActionToast(null), 4000);
+    } catch {
+      setParlayActionToast('刷新未保存，请检查浏览器存储空间和战报格式。');
+    }
   };
 
   // Delete single parlay
@@ -385,10 +393,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
       message: '确定要删除这期 2串1 战报吗？',
       confirmLabel: '确认删除',
       onConfirm: () => {
-        deleteParlayReview(id);
-        const currentRevs = getPostMatchReviews();
-        const updated = getParlayReviews().map((p) => evaluateParlaySettlement(p, currentRevs));
-        setParlayReviews(updated);
+        setParlayReviews(deleteParlayReview(id));
       },
     });
   };
@@ -528,15 +533,15 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
     return Array.from(groupsMap.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
   }, [reviews]);
 
-  const visibleReviews = reviews.filter((rev) =>
-    (selectedDateFilter === 'ALL' || getReviewSalesInfo(rev).salesDate === selectedDateFilter) &&
+  const visibleReviews = useMemo(() => reviews.filter((rev) =>
+    (selectedDateFilter === 'ALL' || rev.salesDate === selectedDateFilter) &&
     (selectedStarFilter === 'ALL' || (rev.priorReport?.decision?.starRating || 3) === selectedStarFilter)
-  );
-  const selectedReviews = reviews.filter((rev) => selectedReviewIds[rev.id]);
+  ), [reviews, selectedDateFilter, selectedStarFilter]);
+  const selectedReviews = useMemo(() => reviews.filter((rev) => selectedReviewIds[rev.id]), [reviews, selectedReviewIds]);
   const allVisibleSelected = visibleReviews.length > 0 && visibleReviews.every((rev) => selectedReviewIds[rev.id]);
-  const incompleteReviewDateCount = reviews.filter((rev) =>
+  const incompleteReviewDateCount = useMemo(() => reviews.filter((rev) =>
     !hasFullKickoffDate(rev.matchData?.matchInfo?.matchTime) && !rev.salesDateOverride
-  ).length;
+  ).length, [reviews]);
 
   // Keep queue copies aligned with the authoritative review store without rewriting match data.
   const syncQueueReviewCopies = (updatedReviews: PostMatchReview[]) => {
@@ -582,10 +587,10 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
   };
 
   // Toggle group collapse
-  const toggleDateCollapse = (dateKey: string) => {
+  const toggleDateCollapse = (dateKey: string, collapsed: boolean) => {
     setCollapsedDateGroups((prev) => ({
       ...prev,
-      [dateKey]: !prev[dateKey],
+      [dateKey]: !collapsed,
     }));
   };
 
@@ -784,15 +789,13 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
   };
 
   useEffect(() => {
-    const currentReviews = getPostMatchReviews();
-    setRules(getExperienceRules());
-    setReviews(currentReviews);
-
-    // Auto-heal queue if some matches are in persistent review store but not marked in queue
-    if (queue && queue.length > 0 && currentReviews.length > 0) {
+    // Reuse the archive loaded by the state initializer, including on the first render.
+    if (queue.length && reviews.length) {
+      const byId = new Map(reviews.map(review => [review.id, review]));
+      const byDay = indexReviewDays(reviews);
       let needsHeal = false;
       const healedQueue = queue.map((item) => {
-        const linkedReview = currentReviews.find((rev) => rev.id === item.review?.id || rev.id === item.id);
+        const linkedReview = byId.get(item.review?.id || item.id) || byId.get(item.id);
         if (item.isReviewed && item.review && item.finalScore) {
           if (linkedReview && JSON.stringify(linkedReview) !== JSON.stringify(item.review)) {
             needsHeal = true;
@@ -803,10 +806,10 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
 
         const home = (item.data?.matchInfo?.homeTeam || '').replace(/\s+/g, '').toLowerCase();
         const away = (item.data?.matchInfo?.awayTeam || '').replace(/\s+/g, '').toLowerCase();
-        const matchingReviews = currentReviews.filter((r) => {
-          if (r.id === item.id || r.id === item.review?.id) return true;
-          if (!salesDatesCompatible(item.data?.matchInfo?.matchTime, item.timestamp, item.review?.salesDateOverride || item.review?.salesDate,
-            r.matchData?.matchInfo?.matchTime, r.reviewTimestamp, r.salesDateOverride || r.salesDate)) return false;
+        const day = item.review?.salesDateOverride || knownSalesDate(item.data?.matchInfo?.matchTime,
+          item.timestamp, item.review?.salesDate);
+        const candidates = day ? byDay.get(day) || [] : reviews;
+        const matchingReviews = linkedReview ? [] : candidates.filter((r) => {
           const rHome = (r.matchData?.matchInfo?.homeTeam || '').replace(/\s+/g, '').toLowerCase();
           const rAway = (r.matchData?.matchInfo?.awayTeam || '').replace(/\s+/g, '').toLowerCase();
           return (
@@ -1015,7 +1018,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
     try {
       let newlyVerified = 0;
       let totalExecuted = 0;
-      let rulesEvolvedCount = 0;
+      const pendingReviews: PostMatchReview[] = [];
       const updatedQueue = [...queue];
       const existingQueueIds = new Set(queue.map((match) => match.id));
 
@@ -1142,13 +1145,12 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
         // Evaluate deterministically: 依各场真实开赛时间与竞彩销售日法则独立精算归属（方便分销售日对照验证）
         // 后备时间戳沿用队列创建/导入时间戳，避免复盘时刻把历史场次改判到今天的销售日
         const queueTimestamp = queueIdx >= 0 ? updatedQueue[queueIdx].timestamp : Date.now();
-        const review = evaluateMatchOutcomeAndExtractLesson(
+        const review = buildPostMatchReview(
           targetMatch,
           targetReport,
           item.homeScore,
           item.awayScore,
           item.incidents || '批量赛果智能归因',
-          batchSyncToCoreRules, // 是否沉淀进《财富经》核心法则库
           effectivePreferredDate, // 缺完整开赛日期时才使用逐场或批次销售日锚
           queueTimestamp,       // 后备时间戳使用队列创建/导入时间戳
           existingReview,       // 保留已归档场次的稳定 ID 与人工确认销售日
@@ -1160,12 +1162,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
         }
         totalExecuted++;
 
-        if (batchSyncToCoreRules && review.outcomeEvaluation.modelVerified) {
-          rulesEvolvedCount++;
-        }
-
-        // Persist review to authoritative storage
-        if (!savePostMatchReview(review)) return;
+        pendingReviews.push(review);
 
         // Update in queue - strictly mark isReviewed: true, finalScore, isLocked, and review!
         const finalScoreStr = `${item.homeScore}-${item.awayScore}`;
@@ -1210,14 +1207,14 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
         }
       }
 
-      // Update state and queue
+      if (!savePostMatchReviews(pendingReviews)) return;
+      if (batchSyncToCoreRules) saveReviewLessons(pendingReviews);
       onUpdateQueue(updatedQueue);
-      setRules(getExperienceRules());
-      setReviews(getPostMatchReviews());
-
       const currentReviews = getPostMatchReviews();
       const distinctSalesDates = new Set(currentReviews.map(r => r.salesDate).filter(Boolean));
       const cleanRules = getExperienceRules();
+      setRules(cleanRules);
+      setReviews(currentReviews);
 
       setBatchReviewSummary(
         `🎉 成功批量完成 ${totalExecuted} 场赛果深度复盘！已按开赛日期或销售日锚归档入库（历史共覆盖 ${distinctSalesDates.size} 个销售日周期，缺日期记录可在历史中选中修正）！其中 ${newlyVerified} 场完全印证盘口风控${
@@ -1255,11 +1252,11 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
     : activeReviewQueueMatches.length === 1 ? activeReviewQueueMatches[0] : undefined;
   const activeReviewQueueItem = matchingQueueItem ? sealQueuePrediction(matchingQueueItem, Date.now()) : undefined;
   const activeReviewMatchData = activeReviewQueueItem?.predictionSnapshot ? activeReviewQueueItem.data : activeReviewInput;
-  const matchingActiveReviews = reviews.filter((rev) =>
+  const matchingActiveReviews = useMemo(() => reviews.filter((rev) =>
     rev.matchData?.matchInfo?.homeTeam === activeReviewMatchData.matchInfo.homeTeam &&
     rev.matchData?.matchInfo?.awayTeam === activeReviewMatchData.matchInfo.awayTeam &&
     rev.matchData?.matchInfo?.matchTime === activeReviewMatchData.matchInfo.matchTime
-  );
+  ), [reviews, activeReviewMatchData]);
   const existingActiveReview = activeReviewQueueItem?.review ||
     (matchingActiveReviews.length === 1 ? matchingActiveReviews[0] : undefined);
   const activeReviewFallbackTimestamp = activeReviewQueueItem?.timestamp || existingActiveReview?.reviewTimestamp || Date.now();
@@ -1299,13 +1296,12 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
       }
 
       // 2. 基准复盘：以导入时间戳与已确认销售日为锚，避免历史场次被改判到今天的销售日
-      const localReview = evaluateMatchOutcomeAndExtractLesson(
+      const localReview = buildPostMatchReview(
         activeReviewMatchData,
         activeReviewReport,
         actualHomeScore,
         actualAwayScore,
         incidents,
-        false,
         activeReviewPreferredSalesDate,
         activeReviewFallbackTimestamp,
         existingActiveReview,
@@ -1536,15 +1532,26 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
     }
   };
 
+  const filteredParlays = useMemo(() => parlayReviews.filter((p) => {
+    if (parlayFilterStatus === 'GRAND_SLAM') return p.isGrandSlam;
+    if (parlayFilterStatus === 'EURO_HIT') return p.euroParlayHit;
+    if (parlayFilterStatus === 'HANDICAP_HIT') return p.handicapParlayHit;
+    if (parlayFilterStatus === 'BROKEN') return p.settlementStatus === 'SETTLED_BROKEN';
+    if (parlayFilterStatus === 'PENDING') return p.settlementStatus === 'PENDING';
+    return true;
+  }), [parlayReviews, parlayFilterStatus]);
+
   // Stats calculation
   const totalReviews = reviews.length;
   const overallEuro = useMemo(() => euroStatistics(reviews), [reviews]);
   const hasReviewSelection = selectedReviews.length > 0;
-  const settlement = hasReviewSelection ? euroStatistics(selectedReviews) : overallEuro;
+  const settlement = useMemo(() => selectedReviews.length ? euroStatistics(selectedReviews) : overallEuro, [selectedReviews, overallEuro]);
   const settlementCount = hasReviewSelection ? selectedReviews.length : reviews.length;
-  const handicapHits = reviews.filter((r) => r.outcomeEvaluation.handicapHit).length;
-  const ouHits = reviews.filter((r) => r.outcomeEvaluation.overUnderHit).length;
-  const scoreHits = reviews.filter((r) => r.outcomeEvaluation.scoreHit).length;
+  const { handicapHits, ouHits, scoreHits } = useMemo(() => ({
+    handicapHits: reviews.filter((r) => r.outcomeEvaluation.handicapHit).length,
+    ouHits: reviews.filter((r) => r.outcomeEvaluation.overUnderHit).length,
+    scoreHits: reviews.filter((r) => r.outcomeEvaluation.scoreHit).length,
+  }), [reviews]);
   const euroRate = displayRate(overallEuro.hits, overallEuro.settled);
   const handicapRate = displayRate(handicapHits, totalReviews);
   const ouRate = displayRate(ouHits, totalReviews);
@@ -3714,8 +3721,9 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
                     (group) =>
                       selectedDateFilter === 'ALL' || group.dateKey === selectedDateFilter
                   )
-                  .map((group) => {
-                    const isCollapsed = !!collapsedDateGroups[group.dateKey];
+                  .map((group, index) => {
+                    const isCollapsed = collapsedDateGroups[group.dateKey] ??
+                      (selectedDateFilter === 'ALL' && reviews.length > 80 && index >= 2);
 
                     return (
                       <div
@@ -3724,7 +3732,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
                       >
                         {/* Date Group Header */}
                         <div
-                          onClick={() => toggleDateCollapse(group.dateKey)}
+                          onClick={() => toggleDateCollapse(group.dateKey, isCollapsed)}
                           className="bg-slate-950/80 hover:bg-slate-950 p-3.5 border-b border-slate-800/80 flex flex-col md:flex-row md:items-center justify-between gap-2.5 cursor-pointer transition-colors"
                         >
                           <div className="flex items-center gap-2.5 flex-wrap">
@@ -4461,7 +4469,10 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setParlayFilterStatus(tab.id)}
+                onClick={() => {
+                  setParlayFilterStatus(tab.id);
+                  setParlayLimit(20);
+                }}
                 className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
                   parlayFilterStatus === tab.id
                     ? 'bg-amber-500 text-slate-950 shadow'
@@ -4498,23 +4509,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
             </div>
           ) : (
             <div className="space-y-3.5">
-              {parlayReviews
-                .filter((p) => {
-                  if (parlayFilterStatus === 'GRAND_SLAM') return p.isGrandSlam;
-                  if (parlayFilterStatus === 'EURO_HIT') return p.euroParlayHit;
-                  if (parlayFilterStatus === 'HANDICAP_HIT') return p.handicapParlayHit;
-                  if (parlayFilterStatus === 'BROKEN') return p.settlementStatus === 'SETTLED_BROKEN';
-                  if (parlayFilterStatus === 'PENDING') return p.settlementStatus === 'PENDING';
-                  return true;
-                })
-                .sort((a, b) => {
-                  // 严格倒序排序：最新销售日优先，相同销售日则最新创建时间优先
-                  const dateA = a.salesDate || '';
-                  const dateB = b.salesDate || '';
-                  const dateCmp = dateB.localeCompare(dateA);
-                  if (dateCmp !== 0) return dateCmp;
-                  return (b.createdAt || 0) - (a.createdAt || 0);
-                })
+              {filteredParlays.slice(0, parlayLimit)
                 .map((parlay) => {
                   const m1 = parlay.match1;
                   const m2 = parlay.match2;
@@ -4864,6 +4859,12 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
                     </div>
                   );
                 })}
+              {filteredParlays.length > parlayLimit && (
+                <button type="button" onClick={() => setParlayLimit(limit => limit + 20)}
+                  className="w-full rounded-lg border border-slate-700 py-2 text-xs text-amber-300 hover:bg-slate-800">
+                  加载更多战报（已显示 {parlayLimit} / {filteredParlays.length} 期）
+                </button>
+              )}
             </div>
           )}
         </div>
