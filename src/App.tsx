@@ -35,6 +35,7 @@ import { AlertTriangle, ChevronDown, RotateCcw } from 'lucide-react';
 // so the default report tab doesn't pay for them up front.
 const BatchMatrixDashboard = lazy(() => import('./components/BatchMatrixDashboard').then((m) => ({ default: m.BatchMatrixDashboard })));
 const ReviewEvolutionView = lazy(() => import('./components/ReviewEvolutionView').then((m) => ({ default: m.ReviewEvolutionView })));
+const V7Desk = lazy(() => import('./components/V7Desk'));
 const ModelKnowledgeBase = lazy(() => import('./components/ModelKnowledgeBase').then((m) => ({ default: m.ModelKnowledgeBase })));
 
 import { createQueueWriter, isQuotaExceededError, QUEUE_STORAGE_KEY } from './utils/queuePersistence';
@@ -299,14 +300,15 @@ export default function App() {
   });
 
   // Persistent Active Tab
-  const [activeTab, setActiveTab] = useState<'report' | 'calculator' | 'models' | 'batch' | 'review'>(() => {
+  const [v7Text, setV7Text] = useState('');
+  const [activeTab, setActiveTab] = useState<'report' | 'calculator' | 'models' | 'batch' | 'review' | 'v7'>(() => {
     try {
       const saved = localStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
-      if (saved && ['report', 'calculator', 'models', 'batch', 'review'].includes(saved)) {
+      if (saved && ['report', 'calculator', 'models', 'batch', 'review', 'v7'].includes(saved)) {
         return saved as any;
       }
     } catch (e) {}
-    return 'report';
+    return 'v7';
   });
 
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -1127,7 +1129,7 @@ export default function App() {
       />
 
       {/* Contextual Workspace Strip (Match switcher, active context metadata, reset action) */}
-      <div className="border-b border-slate-800/70 bg-slate-900/50">
+      {activeTab !== 'v7' && <div className="border-b border-slate-800/70 bg-slate-900/50">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-2 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className="relative">
@@ -1180,6 +1182,9 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-4 text-xs shrink-0">
+            <button type="button" className="text-teal-300 hover:underline" onClick={() => setActiveTab('v7')}>
+              旧版档案独立 · 前往 V7
+            </button>
             <span className="hidden sm:inline text-slate-500 font-mono">
               队列 {batchQueue.length} 场
             </span>
@@ -1194,7 +1199,7 @@ export default function App() {
             </button>
           </div>
         </div>
-      </div>
+      </div>}
 
       {storageWarning && (
         <div role="alert" className="max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 pt-4">
@@ -1216,6 +1221,11 @@ export default function App() {
 
       {/* Main Terminal Body */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+        {activeTab === 'v7' && (
+          <Suspense fallback={<p className="text-sm text-slate-400">正在读取 V7 档案…</p>}>
+            <V7Desk initialText={v7Text} consume={() => setV7Text('')} />
+          </Suspense>
+        )}
         {/* SCENARIO 1: FULL-WIDTH WORKSPACE TABS (Batch Matrix, Post-Match Review, Model KB) */}
         {(activeTab === 'batch' || activeTab === 'review' || activeTab === 'models') && (
           <div className="w-full space-y-6">
@@ -1357,6 +1367,7 @@ export default function App() {
         onClose={() => setIsUploadModalOpen(false)}
         onImageAnalyzed={handleImageAnalyzed}
         onBatchImported={handleBatchImported}
+        onTitanImported={text => { setV7Text(text); setActiveTab('v7'); }}
       />
 
       {/* In-app confirmation modal for resetting to teaching presets */}

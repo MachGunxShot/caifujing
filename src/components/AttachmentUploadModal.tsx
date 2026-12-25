@@ -16,12 +16,14 @@ import {
 import { parseImageMatch } from '../utils/importValidation';
 import { FullMatchData } from '../types/fortuneActuary';
 import { parseBatchMatchesFromText, SAMPLE_BATCH_CSV, SAMPLE_BATCH_MARKDOWN } from '../utils/textParser';
+import { isTitanFile, parseTitan } from '../utils/titanSnapshot';
 
 interface AttachmentUploadModalProps {
   isOpen: boolean;
   onClose: () => void;
   onImageAnalyzed: (extractedData: FullMatchData, aiAnalysis: string, geminiModel?: string) => void;
   onBatchImported: (matches: FullMatchData[]) => void;
+  onTitanImported: (text: string) => void;
 }
 
 export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
@@ -29,6 +31,7 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
   onClose,
   onImageAnalyzed,
   onBatchImported,
+  onTitanImported,
 }) => {
   const [activeTab, setActiveTab] = useState<'image' | 'batch' | 'architecture'>('image');
   const [isDragging, setIsDragging] = useState(false);
@@ -119,6 +122,15 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
   const handleBatchTextChange = (text: string) => {
     setModalError(null);
     setBatchRawText(text);
+    if (isTitanFile(text)) {
+      try {
+        setParsedPreviewCount(parseTitan(text).length);
+      } catch (error) {
+        setParsedPreviewCount(0);
+        setModalError(error instanceof Error ? error.message : '球探快照格式错误');
+      }
+      return;
+    }
     const matches = parseBatchMatchesFromText(text);
     setParsedPreviewCount(matches.length);
   };
@@ -133,6 +145,13 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
   };
 
   const handleBatchSubmit = () => {
+    if (isTitanFile(batchRawText)) {
+      onTitanImported(batchRawText);
+      setBatchRawText('');
+      setParsedPreviewCount(0);
+      onClose();
+      return;
+    }
     const matches = parseBatchMatchesFromText(batchRawText);
     if (matches.length === 0) {
       setModalError('未检测到有效的赛事格式，请参考范例文本或点击“载入标准批量模板”');
@@ -200,7 +219,7 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
             }`}
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
-            <span>批量多场次导入 (CSV / 文本 / MD)</span>
+            <span>批量导入 · 球探 / MD / JSON / CSV</span>
           </button>
           <button
             type="button"
@@ -373,24 +392,28 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
                     onClick={() => batchFileInputRef.current?.click()}
                     className="px-2.5 py-1 bg-slate-800 hover:bg-slate-750 text-slate-200 text-xs rounded border border-slate-700"
                   >
-                    上传 .csv/.md/.txt 文件
+                    上传 .csv/.md/.txt/.json 文件
                   </button>
                   <input
                     type="file"
                     ref={batchFileInputRef}
-                    accept=".csv,.txt,.tsv,.md"
+                    accept=".csv,.txt,.tsv,.md,.json"
                     className="hidden"
                     onChange={(e) => {
                       if (e.target.files && e.target.files[0]) {
                         handleBatchFileSelect(e.target.files[0]);
+                        e.target.value = '';
                       }
                     }}
                   />
                 </div>
               </div>
 
-              {/* Multi-Import & Kickoff Lock Protection Notice */}
-              <div className="space-y-1.5">
+              {isTitanFile(batchRawText) ? (
+                <p className="rounded-xl border border-teal-800 bg-teal-950/30 p-3 text-xs text-teal-200">
+                  V7 按快照时点对撞。请优先使用球探数据.json，缺少逐家即时概率的 Markdown 将列入剥离区。
+                </p>
+              ) : <div className="space-y-1.5">
                 <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2 flex items-center justify-between text-xs text-amber-300">
                   <div className="flex items-center gap-2">
                     <span className="text-amber-400 font-bold">🔒 终盘快照差量更新保护：</span>
@@ -407,7 +430,7 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
                     </span>
                   </div>
                 </div>
-              </div>
+              </div>}
 
               <textarea
                 value={batchRawText}
@@ -431,7 +454,7 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
                     <span>成功解析 {parsedPreviewCount} 场比赛数据</span>
                   </div>
                   <span className="text-[11px] text-slate-400">
-                    将导入至【批量矩阵队列池】，采用上下文隔离独立精算
+                    {isTitanFile(batchRawText) ? '球探快照将在 V7 定盘中逐场核验' : '将导入至【批量矩阵队列池】，采用上下文隔离独立精算'}
                   </span>
                 </div>
               )}
@@ -451,7 +474,7 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
                   className="px-5 py-2 text-xs font-bold text-slate-950 bg-emerald-500 hover:bg-emerald-400 rounded-lg transition-colors disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
                 >
                   <Layers className="w-3.5 h-3.5" />
-                  <span>导入批处理队列 ({parsedPreviewCount} 场)</span>
+                  <span>{isTitanFile(batchRawText) ? '导入 V7 定盘' : '导入批处理队列'} ({parsedPreviewCount} 场)</span>
                 </button>
               </div>
             </div>

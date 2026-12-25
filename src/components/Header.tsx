@@ -5,8 +5,8 @@ import { FullMatchData, BatchMatchItem } from '../types/fortuneActuary';
 
 interface HeaderProps {
   onSelectPreset: (preset: PresetCase) => void;
-  activeTab: 'report' | 'calculator' | 'models' | 'batch' | 'review';
-  setActiveTab: (tab: 'report' | 'calculator' | 'models' | 'batch' | 'review') => void;
+  activeTab: 'report' | 'calculator' | 'models' | 'batch' | 'review' | 'v7';
+  setActiveTab: (tab: HeaderProps['activeTab']) => void;
   onReset: () => void;
   isAiAnalyzing: boolean;
   onOpenUploadModal: () => void;
@@ -17,6 +17,7 @@ interface HeaderProps {
 }
 
 const NAV_ITEMS: Array<{ id: HeaderProps['activeTab']; label: string }> = [
+  { id: 'v7', label: 'V7 定盘' },
   { id: 'report', label: '三维测谎' },
   { id: 'batch', label: '批量矩阵' },
   { id: 'calculator', label: '精算盘口' },
@@ -33,11 +34,11 @@ export const Header: React.FC<HeaderProps> = ({
   return (
     <header className="sticky top-0 z-40 border-b border-slate-800/90 bg-slate-950/90 backdrop-blur-xl">
       <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="h-14 flex items-center justify-between gap-6 sm:gap-8">
+        <div className="flex flex-wrap items-center justify-between gap-2 py-2 lg:h-14 lg:flex-nowrap lg:gap-6 lg:py-0">
           {/* Zone 1: Minimalist Brand Wordmark (single line, no badges or taglines) */}
           <button
             type="button"
-            onClick={() => setActiveTab('report')}
+            onClick={() => setActiveTab('v7')}
             className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 cursor-pointer group"
           >
             <span
@@ -54,7 +55,7 @@ export const Header: React.FC<HeaderProps> = ({
           {/* Zone 2: Clean Typographic Navigation Links */}
           <nav
             aria-label="主导航"
-            className="flex items-center gap-1 sm:gap-6 overflow-x-auto h-full"
+            className="order-last grid w-full grid-cols-3 justify-items-center gap-1 sm:flex sm:justify-between lg:order-none lg:h-full lg:w-auto lg:gap-5 [&>button]:min-h-8"
           >
             {NAV_ITEMS.map((item) => {
               const isActive = activeTab === item.id;

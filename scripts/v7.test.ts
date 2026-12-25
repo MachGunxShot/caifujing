@@ -1,0 +1,173 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { parseTitan, titanLine, type Quote, type Snapshot } from '../src/utils/titanSnapshot';
+import { assessV7, mergeSnapshot } from '../src/utils/coreRulesV7';
+import { ledger, reviewGate, scoreUpdates, settleLine, stats } from '../src/utils/v7Ledger';
+
+function sample(): Snapshot {
+  const at = Date.parse('2026-01-03T12:00:00+08:00');
+  const euro = Array.from({length:20},(_,i):Quote => ({
+    id:String(i), name:'William Hill', open:[1.4,4,6], now:[1.3,4,6], probability:[70,20,10],
+  }));
+  const asian = Array.from({length:15},(_,i):Quote => ({
+    id:String(i), name:'A', open:[0.98,1,0.88], now:[0.92,1,0.9],
+  }));
+  const goals = Array.from({length:18},(_,i):Quote => ({
+    id:String(i), name:'B', open:[0.9,2.5,0.9], now:[0.86,3,0.9],
+  }));
+  return {id:'100',home:'主场',away:'客场',day:'2026-01-03',at,kickoff:at+4*3600000,euro,asian,goals,issues:[]};
+}
+
+test('Titan percentages and signed split lines, main rows only, no imputed probabilities', () => {
+  assert.equal(titanLine('-0.5/1'),-0.75);
+  assert.equal(titanLine('受让平手/半球'),-0.25);
+  assert.equal(titanLine('四球/四球半'),4.25);
+  const section = (title:string, n:number, value:string) => '### '+title+'\n| 公司ID | 名称 | 盘口行 | 初盘 | 即时 | 即时概率 |\n|---|---|---|---|---|---|\n' +
+    Array.from({length:n},(_,i)=>'| '+i+' | A | 1 | '+value+' | '+value+' | 70 / 20 / 10 |\n| '+i+' | A | 2 | - | - | - |\n').join('');
+  const raw = '# 球探独立抓取\n数据时点：2026-01-03 12:00；销售日：2026-01-03\n## 1 主场 vs 客场\n球探ID：100；开赛：2026-01-03 16:00\n' +
+    section('亚让',10,'0.9 / 半球/一球 / 0.96') + section('大小球',15,'0.8 / 2.5 / 1.0') + section('欧指',20,'1.4 / 4 / 6');
+  const [s] = parseTitan(raw);
+  assert.deepEqual(s.issues,[]);
+  assert.equal(s.asian.length,10);
+  assert.equal(assessV7(s).section,0);
+  assert.equal(assessV7(parseTitan(raw.replaceAll('即时概率','未知'))[0]).section,5);
+  assert.equal(assessV7(parseTitan(raw.replace('### 亚让','### 缺失'))[0]).section,5);
+  assert.throws(()=>parseTitan(raw.replace('数据时点','无时点')));
+});
+
+test('five and four star thresholds use distinct trend counts and unrounded means',()=>{
+  const s = sample();
+  s.euro.forEach((q,i)=>{q.now[0]=i<12?1.3:1.41;});
+  assert.equal(assessV7(s).section,0);
+  s.euro[11].now[0]=1.41;
+  assert.equal(assessV7(s).pick,null);
+  s.euro.forEach(q=>q.probability=[50,25,25]);
+  s.euro[10].now[0]=1.4;
+  assert.equal(assessV7(s).section,1);
+  s.euro[9].now[0]=1.4;
+  assert.equal(assessV7(s).pick,null);
+  s.euro[0].now[0]=4;
+  assert.match(assessV7(s).reason,/抬升/);
+});
+
+test('full-water consensus never cherry-picks split lines, grey and two-step retreats veto',()=>{
+  const s=sample();
+  s.asian.forEach(q=>q.now[0]=1);
+  assert.equal(assessV7(s).pick,null);
+  s.asian.slice(0,7).forEach(q=>q.now[1]=1.25);
+  assert.equal(assessV7(s).pick,0);
+  s.asian.forEach(q=>q.now=[0.85,0.75,1]);
+  assert.equal(assessV7(s).pick,null);
+  s.asian.forEach(q=>q.now=[0.91,0.5,1]);
+  assert.equal(assessV7(s).pick,null);
+});
+
+test('draw requires the full white list, including every total and a major firm',()=>{
+  const s=sample();
+  s.euro.forEach(q=>{q.probability=[34,33,33];q.now[1]=2.9;});
+  s.asian.forEach(q=>q.now[1]=0);
+  s.goals.forEach(q=>q.now[1]=2);
+  assert.equal(assessV7(s).pick,1);
+  s.goals[0].now[1]=2.25;
+  assert.equal(assessV7(s).pick,null);
+  s.goals[0].now[1]=2;
+  s.euro.forEach(q=>q.name='other');
+  assert.equal(assessV7(s).pick,null);
+});
+
+test('only a strict majority rising and modal over water at most 0.86 qualifies',()=>{
+  const s=sample();
+  s.goals.slice(0,9).forEach(q=>q.open[1]=3);
+  assert.equal(assessV7(s).over,false);
+  s.goals[0].open[1]=2.5;
+  assert.equal(assessV7(s).over,true);
+  s.goals[0].now[0]=0.87;
+  assert.equal(assessV7(s).over,false);
+  s.goals.forEach(q=>q.now=[0.5,2,0.5]);
+  assert.equal(assessV7(s).over,false);
+});
+
+test('observation, duplicate, late revision gates, locked and unconfirmed in-play cases',()=>{
+  const s=sample();
+  const early=mergeSnapshot(undefined,{...s,at:s.at-3*3600000});
+  assert.equal(early.decision.section,4);
+  const locked=mergeSnapshot(early,s);
+  assert.equal(locked.decision.section,0);
+  assert.equal(mergeSnapshot(locked,s).snapshot,s);
+  const late=structuredClone(s);
+  late.at+=3600000;
+  late.euro.forEach(q=>q.now[0]=1.5);
+  late.asian.slice(0,5).forEach(q=>q.now[1]=0.5);
+  assert.equal(mergeSnapshot(locked,late).decision.pick,0);
+  late.asian[5].now[1]=0.5;
+  assert.equal(mergeSnapshot(locked,late).changed,true);
+  late.asian.forEach(q=>q.now=[1.04,1,0.9]);
+  assert.equal(mergeSnapshot(locked,late).decision.pick,null);
+  const live = {...late,at:s.kickoff};
+  assert.equal(mergeSnapshot(early,live).decision.section,5);
+  assert.equal(mergeSnapshot(locked,live).decision.pick,0);
+});
+
+test('incomplete files accept full data but in-play exclusions cannot roll back into observation',()=>{
+  const s=sample();
+  const missing=mergeSnapshot(undefined,{...s,issues:['缺少即时概率']});
+  assert.equal(mergeSnapshot(missing,s).decision.section,0);
+  const live=mergeSnapshot(undefined,{...s,at:s.kickoff,issues:['已开赛或封盘']});
+  const early={...s,at:s.at-3*3600000};
+  assert.equal(mergeSnapshot(live,early).decision.section,5);
+  assert.equal(mergeSnapshot(live,s).decision.section,0);
+  assert.throws(()=>mergeSnapshot(missing,{...s,home:'另一队'}),/冲突/);
+  const settled={...mergeSnapshot(undefined,s),score:[1,0] as [number,number]};
+  assert.deepEqual(mergeSnapshot(settled,live.snapshot).score,[1,0]);
+});
+
+test('read 90-minute scores only, even with a missing regulation field and a populated final score',()=>{
+  const s=sample();
+  const e=mergeSnapshot(undefined,s);
+  const fromTable=(row:string)=>scoreUpdates([e],s.day,
+    '| 球探ID | 全场比分 | 90分钟比分 | 点球 |\n'+row,s.kickoff+7200000).updates;
+  assert.equal(fromTable('| T100 | 3:2 | | 5:3 |').length,0);
+  assert.deepEqual(fromTable('| T100 | 3:2 | 2:2 | 5:3 |')[0].score,[2,2]);
+  assert.equal(fromTable('| T101 | 3:2 | 2:2 | 5:3 |').length,0);
+});
+
+test('ambiguous team names require an explicit ID and inconsistent IDs never fall back to names',()=>{
+  const s=sample();
+  const entries=[s,{...s,id:'101'}].map(row=>mergeSnapshot(undefined,row));
+  const read=(text:string)=>scoreUpdates(entries,s.day,text,s.kickoff+7200000).updates;
+  assert.equal(read('主场 3:0 客场').length,0);
+  assert.equal(read('T101 3:0')[0].snapshot.id,'101');
+  const header='| 球探ID | 主队 | 比分 | 客队 | 状态 |\n';
+  assert.equal(read(header+'| T101 | 主场 | 1:0 | 客场 | 进行中 |').length,0);
+  assert.equal(read(header+'| T101 | 其他球队 | 1:0 | 客场 | 完场 |').length,0);
+});
+
+test('90-minute settlement is per match, separate from reference and from skipped lines',()=>{
+  const s=sample();
+  const e=mergeSnapshot(undefined,s);
+  const rows=scoreUpdates([e],s.day,'T100 2:1\n主场 2:1 客场\nT100 5:3 点球',s.kickoff+7200000).updates;
+  const book=ledger(rows);
+  assert.equal(book.settled,1);
+  assert.equal(book.euro.wins,1);
+  assert.equal(book.over.pushes,1);
+  assert.equal(stats(book.over).hit,null);
+  assert.equal(stats(book.over).roi,0);
+  assert.equal(book.reference.pushes,1);
+  assert.equal(settleLine(-0.25,0.9),-0.5);
+  assert.equal(settleLine(0.25,0.9),0.45);
+  assert.throws(()=>scoreUpdates([e],s.day,'T100 2:0\nT100 2:1',s.kickoff+7200000));
+  assert.equal(scoreUpdates([e],s.day,'T100 1:1',s.at).updates.length,0);
+  assert.equal(scoreUpdates([e],'2026-01-04','T100 1:1').updates.length,0);
+  const table = '| 开赛 | 对阵 | 比分 | 点球 |\n| 18:00 | 主场 vs 客场 | 2:2 | 3:4 |';
+  const finished=s.kickoff+7200000;
+  assert.deepEqual(scoreUpdates([e],s.day,table,finished).updates[0].score,[2,2]);
+  const normal = '| 主队 | 常规时间 | 客队 | 点球 |\n| 主场 | 1:1 | 客场 | 5:3 |';
+  assert.deepEqual(scoreUpdates([e],s.day,normal,finished).updates[0].score,[1,1]);
+  assert.throws(()=>scoreUpdates([e],s.day,'# 1 月 4 日销售日赛果\n'+normal),/销售日不符/);
+  assert.equal(scoreUpdates([e],s.day,normal.replace('常规时间','加时比分'),finished).updates.length,0);
+  const many=Array.from({length:60},(_,i)=>({...rows[0],snapshot:{...s,id:String(i),day:'2026-01-0'+(i%3+1)}}));
+  assert.equal(ledger(many).eligible,true);
+  assert.equal(ledger(many.slice(0,59)).eligible,false);
+  assert.match(reviewGate({wins:1,losses:3,pushes:1,profit:-0.1},true),/^满足/);
+  assert.match(reviewGate({wins:1,losses:3,pushes:0,profit:0},true),/^未/);
+});
