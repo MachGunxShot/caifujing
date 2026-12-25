@@ -37,7 +37,8 @@ type SourceRow = {
   init?: unknown[]; cur?: unknown[]; prob_cur_source?: unknown[];
   is_main?: boolean; pan_index?: number; initial_valid?: boolean; current_valid?: boolean;
 };
-type Board = { companies?: SourceRow[] };
+type SourceFile = { titan_id?: string; fetched_at?: string };
+type Board = { companies?: SourceRow[]; data_source?: SourceFile };
 type Fixture = {
   titan_id: string; home: string; away: string; time?: string; match_time?: string;
   identity_verified?: boolean; status?: string; is_live?: boolean; closed?: boolean;
@@ -74,7 +75,7 @@ function readBoard(board: Board | undefined, kind: '欧指' | '亚指' | '大小
     if (european) {
       const prob = triple(row.prob_cur_source);
       if (prob.some(p => !(p > 0 && p < 100)) || Math.abs(prob[0]+prob[1]+prob[2]-100) > 0.1) {
-        issues.push('缺少有效即时概率，请用配套球探数据.json');
+        issues.push('缺少有效即时概率，可补传同批次 capture.json 或合并快照.json');
       } else quote.probability = prob;
     }
     rows.push(quote);
@@ -111,7 +112,7 @@ function markdown(text: string) {
   const saleday = text.match(/销售日[：:]\s*(20\d\d-\d\d-\d\d)/)?.[1];
   const fixtures: Fixture[] = [];
   for (const part of text.split(/^##\s+/m).slice(1)) {
-    const title = part.split('\n')[0].match(/^(?:【?\d+[】.、]?\s*)?(.+?)\s+vs\.?\s+(.+)$/i);
+    const title = part.split('\n')[0].trim().match(/^(?:【?\d+[】.、]?\s*)?(.+?)\s+vs\.?\s+(.+)$/i);
     const id = part.match(/球探(?:赛事)?ID[：:]\s*(\d+)/i)?.[1];
     if (!id && !title) continue;
     if (!title || !id) throw Error('无法核对球探场次标题或 ID');
@@ -141,15 +142,38 @@ export function isTitanFile(text: string) {
   return /球探(?:赛事)?ID[：:]\s*\d+|^\s*#\s*球探.*抓取|"source"\s*:\s*"titan007"/im.test(text);
 }
 
+type MergedItem = {
+  titan_id: string; status?: string; fixture?: Fixture; fixture_identity?: Fixture; source_files?: SourceFile[];
+};
+
+// Merged captures have no shared timestamp. Use the last contributing response of each fixture.
+function mergedFixture(item: MergedItem) {
+  const f = item.fixture ?? item.fixture_identity;
+  if (!f || !item.titan_id || String(f.titan_id) !== String(item.titan_id)) throw Error('合并快照的赛事身份不一致');
+  const files = item.fixture
+    ? [f.boards?.ouzhi?.data_source, f.boards?.yazhi?.data_source, f.boards?.daxiao?.data_source]
+    : item.source_files ?? [];
+  const times = files.map(file => {
+    if (file?.titan_id != null && String(file.titan_id) !== String(f.titan_id)) throw Error('合并快照的来源场次不符');
+    return instant(file?.fetched_at ?? '');
+  });
+  const complete = item.fixture && item.status === '三板块核验通过' && times.every(Number.isFinite);
+  const at = Math.max(...times.filter(Number.isFinite));
+  return { f:complete ? f : {...f,identity_verified:false}, at };
+}
+
 export function parseTitan(text: string): Snapshot[] {
   const raw = text.trim();
   if (!raw.startsWith('{') && !isTitanFile(raw)) throw Error('仅支持球探逐家快照，请检查数据源');
   const data = raw.startsWith('{') ? JSON.parse(raw) : markdown(raw);
-  if (data.source !== 'titan007' || !Array.isArray(data.fixtures) || !data.fixtures.length) throw Error('未识别到球探逐家快照，请选择抓取.md 或球探数据.json');
-  const at = instant(data.fetched_at);
-  if (!Number.isFinite(at)) throw Error('缺少有效数据时点，已暂停导入');
+  if (data.source !== 'titan007') throw Error('仅支持球探逐家快照，请检查数据源');
+  const batch: { f:Fixture; at:number }[] = Array.isArray(data.fixtures)
+    ? data.fixtures.map((f:Fixture) => ({ f, at:instant(data.fetched_at) }))
+    : Array.isArray(data.items) ? data.items.map(mergedFixture) : [];
+  if (!batch.length) throw Error('未找到逐家数据，请选择抓取.md、球探数据.json、capture.json 或合并快照.json');
   const ids = new Set<string>();
-  return data.fixtures.map((f: Fixture) => {
+  return batch.map(({f,at}) => {
+    if (!Number.isFinite(at)) throw Error('缺少有效采集时间，请在 snapshots/titan007/ 同批次目录选择合并快照.json 或 capture.json');
     const day = data.saleday || calculateSalesDate(f.match_time || f.time, at).salesDate;
     if (!Number.isFinite(instant(day + ' 00:00'))) throw Error('销售日无效');
     const record = snapshot(f, at, day);
@@ -157,4 +181,27 @@ export function parseTitan(text: string): Snapshot[] {
     ids.add(record.id);
     return record;
   });
+}
+
+// Keep old Markdown previews outside mergeBatch so they cannot change an existing lock.
+export function readTitanImport(text:string) {
+  const raw = text.trim();
+  const previews: Snapshot[] = [];
+  const snapshots: Snapshot[] = [];
+  if (/^#\s*球探抓取合并/.test(raw) && !/(?:数据时点|抓取时间|快照时间)[：:]/.test(raw)) {
+    const data = markdown(raw);
+    if (!data.fixtures.length) throw Error('未找到球探场次，请改用同批次合并快照.json');
+    for (const fixture of data.fixtures) {
+      const s = snapshot(fixture,NaN,data.saleday ?? '');
+      s.issues.unshift('缺少采集时间，请改用同批次合并快照.json');
+      previews.push(s);
+    }
+  } else {
+    const isMarkdown = !raw.startsWith('{');
+    for (const s of parseTitan(raw)) {
+      if (isMarkdown && (!s.euro.length || s.euro.some(q=>!q.probability))) previews.push(s);
+      else snapshots.push(s);
+    }
+  }
+  return { snapshots, previews };
 }

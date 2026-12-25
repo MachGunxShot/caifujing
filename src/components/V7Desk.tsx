@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { FileUp, ClipboardCheck } from 'lucide-react';
-import { parseTitan } from '../utils/titanSnapshot';
+import { readTitanImport, type Snapshot } from '../utils/titanSnapshot';
 import { outcomes, sections, summary, watches, type Entry } from '../utils/coreRulesV7';
 import { ledger, mergeBatch, reviewGate, scoreUpdates, settleEntry, stats, type Track } from '../utils/v7Ledger';
 import { v7Archive } from '../utils/v7Archive';
@@ -19,6 +19,17 @@ function Balance({ title, track }: { title:string; track:Track }) {
     <div className="mt-1 text-sm text-teal-300">{unit(track.profit)} · ROI {pct(value.roi)}</div>
     <div className="mt-1 text-xs text-slate-400">{value.stake} 笔 · 走水 {track.pushes}</div>
   </div>;
+}
+
+function OddsPreview({ snapshot:s }: { snapshot:Snapshot }) {
+  const average = (key:'open'|'now',i:number) =>
+    (s.euro.reduce((sum,row) => sum+row[key][i],0)/s.euro.length).toFixed(3);
+  return <article className={panel + ' space-y-1 text-sm'}>
+    <strong>{s.home} vs {s.away} · T{s.id}</strong>
+    <p className="text-xs text-slate-400">{clock(s.at)} 快照 · 有效欧指 {s.euro.length} 家 · 亚指 {s.asian.length} 家 · 大小球 {s.goals.length} 家</p>
+    {s.euro.length>0 && <p>欧赔均值　{outcomes.map((name,i)=>name+' '+average('open',i)+' → '+average('now',i)).join('　')}</p>}
+    <p className="text-xs text-amber-300">{s.issues.join(' · ')}</p>
+  </article>;
 }
 
 function Fixture({ entry }: { entry: Entry }) {
@@ -58,6 +69,7 @@ export default function V7Desk({ initialText, consume }: { initialText:string; c
   const [input,setInput] = useState('');
   const [mode,setMode] = useState<'snapshot'|'score'>('snapshot');
   const [preview,setPreview] = useState<Entry[]>([]);
+  const [oddsPreview,setOddsPreview] = useState<Snapshot[]>([]);
   const [limit,setLimit] = useState(30);
   const days = useMemo(() => [...new Set(entries.map(e => e.snapshot.day))].sort().reverse(),[entries]);
   const selected = day || days[0] || '';
@@ -71,7 +83,7 @@ export default function V7Desk({ initialText, consume }: { initialText:string; c
   const [base,setBase] = useState<Map<string,Entry>>(new Map());
   const [previewLimit,setPreviewLimit] = useState(30);
   const error = (e:unknown) => setMessage(e instanceof Error ? e.message : '档案操作失败，请检查存储空间');
-  function reset() { setPreview([]); setMessage(''); setInput(''); }
+  function reset() { setPreview([]); setOddsPreview([]); setMessage(''); setInput(''); }
   useEffect(() => {
     let live = true;
     v7Archive().then(data => { if (live) setEntries(data); }).catch(error);
@@ -79,8 +91,18 @@ export default function V7Desk({ initialText, consume }: { initialText:string; c
   }, []);
   async function importFile(text: string) {
     setPending(true);
+    setOddsPreview([]);
+    setChanges([]);
     try {
-      const snapshots = parseTitan(text);
+      const { snapshots, previews:incomplete } = readTitanImport(text);
+      setOddsPreview(incomplete);
+      setPreviewLimit(30);
+      setPreview([]);
+      setMode('snapshot');
+      if (!snapshots.length) {
+        setMessage('原始数据不完整，本次仅预览，未修改定盘和复盘档案。');
+        return;
+      }
       const latest = snapshots.map(s => s.day).sort().at(-1)!;
       let imported: Entry[] = [];
       const data = await v7Archive(previous => {
@@ -90,7 +112,6 @@ export default function V7Desk({ initialText, consume }: { initialText:string; c
       setEntries(data);
       setDay(latest);
       setLimit(30);
-      setPreview([]);
       const importedAt = new Map(snapshots.map(s => [s.id,s.at]));
       setChanges(imported.filter(e => e.changed && importedAt.get(e.snapshot.id) === e.snapshot.at));
       const locked = imported.filter(e => e.decision.section < 4).length;
@@ -98,7 +119,6 @@ export default function V7Desk({ initialText, consume }: { initialText:string; c
       const notes = [...new Set(imported.map(e=>e.note).filter(n => /重复|旧时点|保留|隔离/.test(n)))];
       setMessage(['已核对 ' + imported.length + ' 场，定盘 ' + locked + ' 场，观察 ' + early + ' 场，剥离 ' + (imported.length-locked-early) + ' 场',...notes].join(' · '));
       setInput('');
-      setMode('snapshot');
     } catch (e) { error(e); }
     finally { setPending(false); }
   }
@@ -149,7 +169,7 @@ export default function V7Desk({ initialText, consume }: { initialText:string; c
         <button className={button + (mode === 'snapshot' ? ' bg-teal-900' : '')} onClick={()=>{setMode('snapshot');reset();}}><FileUp className="mr-2 inline size-4"/>早晚盘对撞</button>
         <button className={button + (mode === 'score' ? ' bg-teal-900' : '')} onClick={()=>{setMode('score');reset();}}><ClipboardCheck className="mr-2 inline size-4"/>赛果核销</button>
       </div>
-      <p className="text-xs leading-5 text-slate-400">{mode === 'snapshot' ? '导入球探数据.json 或含即时概率的抓取.md。相同场次再次导入时自动对撞，超过 6 小时仅观察。' :
+      <p className="text-xs leading-5 text-slate-400">{mode === 'snapshot' ? '直接上传新版抓取.md 或球探数据.json。缺少 JSON 时，也可从 snapshots/titan007/ 同批次目录选择 capture.json 或合并快照.json。相同场次自动对撞，超过 6 小时仅观察。' :
         '仅核销所选销售日的完赛比分，含补时，不含加时和点球。可上传赛果.md，或逐行输入 T球探编号 2:1、主队 2:1 客队。'}</p>
       <div className="flex flex-wrap gap-2">
         <label className={button + ' bg-emerald-500 !text-slate-950'}>{mode === 'snapshot' ? '导入球探快照' : '读取赛果文件'}
@@ -165,8 +185,13 @@ export default function V7Desk({ initialText, consume }: { initialText:string; c
         <button className={button} disabled={pending || !input.trim()} onClick={()=>mode === 'snapshot' ? importFile(input) : previewScores(input)}>{mode === 'snapshot'?'导入粘贴内容':'预览核销'}</button>
       </div>
       <textarea className="w-full rounded-lg bg-slate-950 p-3 text-xs" rows={3} aria-label="V7 导入内容" value={input}
-        placeholder={mode === 'snapshot'?'也可粘贴球探快照原文':'每行一场，例如 T3120478 2:1'} onChange={e=>{setInput(e.target.value);setPreview([]);setMessage('');}}/>
+        placeholder={mode === 'snapshot'?'也可粘贴球探快照原文':'每行一场，例如 T3120478 2:1'} onChange={e=>{setInput(e.target.value);setPreview([]);setOddsPreview([]);setMessage('');}}/>
       {message && <p role="status" className="text-sm text-amber-300">{message}</p>}
+      {!!oddsPreview.length && <div className="space-y-2">
+        <h2 className="text-sm font-semibold text-amber-300">仅查看原始报价 · {oddsPreview.length} 场不定盘、不入账</h2>
+        {oddsPreview.slice(0,previewLimit).map(s=><OddsPreview key={s.id} snapshot={s}/>)}
+        {oddsPreview.length>previewLimit && <button className={button} onClick={()=>setPreviewLimit(previewLimit+30)}>查看更多报价</button>}
+      </div>}
       {!!preview.length && <div className="space-y-2 text-xs">
         {preview.slice(0,previewLimit).map(e=><p key={e.snapshot.id}>T{e.snapshot.id} · {e.snapshot.home} vs {e.snapshot.away} · {base.get(e.snapshot.id)?.score?.join(':') || '待结'} → {e.score?.join(':')}</p>)}
         {preview.length>previewLimit && <button className={button} onClick={()=>setPreviewLimit(previewLimit+30)}>查看更多比分（{previewLimit}/{preview.length}）</button>}

@@ -16,7 +16,7 @@ import {
 import { parseImageMatch } from '../utils/importValidation';
 import { FullMatchData } from '../types/fortuneActuary';
 import { parseBatchMatchesFromText, SAMPLE_BATCH_CSV, SAMPLE_BATCH_MARKDOWN } from '../utils/textParser';
-import { isTitanFile, parseTitan } from '../utils/titanSnapshot';
+import { isTitanFile, readTitanImport } from '../utils/titanSnapshot';
 
 interface AttachmentUploadModalProps {
   isOpen: boolean;
@@ -124,7 +124,8 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
     setBatchRawText(text);
     if (isTitanFile(text)) {
       try {
-        setParsedPreviewCount(parseTitan(text).length);
+        const { snapshots, previews } = readTitanImport(text);
+        setParsedPreviewCount(snapshots.length + previews.length);
       } catch (error) {
         setParsedPreviewCount(0);
         setModalError(error instanceof Error ? error.message : '球探快照格式错误');
@@ -411,7 +412,7 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
 
               {isTitanFile(batchRawText) ? (
                 <p className="rounded-xl border border-teal-800 bg-teal-950/30 p-3 text-xs text-teal-200">
-                  V7 按快照时点对撞。请优先使用球探数据.json，缺少逐家即时概率的 Markdown 将列入剥离区。
+                  可直接导入新版抓取.md。旧版缺少即时概率时仅供查看，也可选同批次 capture.json 或合并快照.json。
                 </p>
               ) : <div className="space-y-1.5">
                 <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2 flex items-center justify-between text-xs text-amber-300">

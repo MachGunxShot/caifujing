@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseTitan, titanLine, type Quote, type Snapshot } from '../src/utils/titanSnapshot';
+import { parseTitan, readTitanImport, titanLine, type Quote, type Snapshot } from '../src/utils/titanSnapshot';
 import { assessV7, mergeSnapshot } from '../src/utils/coreRulesV7';
 import { ledger, reviewGate, scoreUpdates, settleLine, stats } from '../src/utils/v7Ledger';
 
@@ -33,6 +33,40 @@ test('Titan percentages and signed split lines, main rows only, no imputed proba
   assert.equal(assessV7(parseTitan(raw.replaceAll('即时概率','未知'))[0]).section,5);
   assert.equal(assessV7(parseTitan(raw.replace('### 亚让','### 缺失'))[0]).section,5);
   assert.throws(()=>parseTitan(raw.replace('数据时点','无时点')));
+  const next = raw.replaceAll('即时概率','即时概率（主 / 平 / 客，%）').replaceAll('\n','\r\n');
+  assert.deepEqual(readTitanImport(next),{snapshots:[s],previews:[]});
+  const legacy = raw.replaceAll('即时概率','未知');
+  const preview = readTitanImport(legacy);
+  assert.equal(preview.snapshots.length,0);
+  assert.equal(preview.previews[0].euro[0].probability,undefined);
+  const merged = readTitanImport('# 球探抓取合并：1场\n'+legacy.slice(legacy.indexOf('## 1')));
+  assert.equal(merged.snapshots.length,0);
+  assert.match(merged.previews[0].issues[0],/合并快照/);
+});
+
+test('merged backups use the latest board time per fixture and reject mismatched sources',()=>{
+  const sampleMatch=sample();
+  const board=(quotes:Quote[],hour:number)=>({
+    companies:quotes.map(q=>({company_id:q.id,company_name:q.name,init:q.open,cur:q.now,prob_cur_source:q.probability})),
+    data_source:{titan_id:'100',fetched_at:'2026-01-03 '+hour+':00'},
+  });
+  const boards={ouzhi:board(sampleMatch.euro,12),yazhi:board(sampleMatch.asian,13),daxiao:board(sampleMatch.goals,11)};
+  const fixture={titan_id:'100',home:'主',away:'客',time:'2026-01-03 16:00',boards};
+  const status='三板块核验通过';
+  const file={source:'titan007',saleday:sampleMatch.day,items:[
+    {titan_id:'100',status,fixture},
+    {titan_id:'200',status:'空表',fixture_identity:{...fixture,titan_id:'200',boards:undefined},
+      source_files:[{titan_id:'200',fetched_at:'2026-01-03 11:00'}]},
+  ]};
+  const read=()=>readTitanImport(JSON.stringify(file)).snapshots;
+  const [first,gap]=read();
+  assert.equal(first.at,sampleMatch.at+3600000);
+  assert.equal(assessV7(first).section,0);
+  assert.equal(assessV7(gap).section,5);
+  boards.daxiao.data_source.fetched_at='2026-01-03 16:00';
+  assert.equal(assessV7(read()[0]).section,5);
+  boards.daxiao.data_source.titan_id='200';
+  assert.throws(read,/来源场次不符/);
 });
 
 test('five and four star thresholds use distinct trend counts and unrounded means',()=>{
