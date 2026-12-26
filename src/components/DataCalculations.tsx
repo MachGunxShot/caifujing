@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { selectedFixture } from '../utils/sharedFixtures';
 import {
   Calculator,
   Percent,
@@ -332,13 +333,7 @@ export const DataCalculations: React.FC<DataCalculationsProps> = ({
               <div className="flex items-center gap-1.5">
                 <span className="text-[11px] text-slate-400">切换测算场次：</span>
                 <select
-                  value={
-                    batchQueue.find(
-                      (q) =>
-                        q.data.matchInfo.homeTeam === matchData.matchInfo.homeTeam &&
-                        q.data.matchInfo.awayTeam === matchData.matchInfo.awayTeam
-                    )?.id || 'current'
-                  }
+                  value={selectedFixture(batchQueue,matchData)?.id || 'current'}
                   onChange={(e) => {
                     const target = batchQueue.find((q) => q.id === e.target.value);
                     if (target && onSelectMatch) {
@@ -347,9 +342,10 @@ export const DataCalculations: React.FC<DataCalculationsProps> = ({
                   }}
                   className="bg-slate-950 border border-slate-800 rounded px-2.5 py-1 text-xs text-cyan-400 font-bold focus:outline-none cursor-pointer"
                 >
+                  <option value="current" disabled>当前盘面</option>
                   {batchQueue.map((item, idx) => (
                     <option key={item.id} value={item.id}>
-                      #{idx + 1} 场：{item.data.matchInfo.homeTeam} vs {item.data.matchInfo.awayTeam}
+                      #{idx + 1} 场：{item.data.matchInfo.homeTeam} vs {item.data.matchInfo.awayTeam} · {item.data.matchInfo.matchTime}
                     </option>
                   ))}
                 </select>

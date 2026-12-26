@@ -2,8 +2,11 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { FileUp, ClipboardCheck } from 'lucide-react';
 import { readTitanImport, type Snapshot } from '../utils/titanSnapshot';
 import { outcomes, sections, summary, watches, type Entry } from '../utils/coreRulesV7';
-import { auditThrough, ledger, mergeBatch, reviewGate, scoreUpdates, settleEntry, stats, studyLedger, studySignals, type StudyRange, type Track } from '../utils/v7Ledger';
+import { auditThrough, ledger, reviewGate, scoreUpdates, settleEntry, stats, studyLedger, studySignals, type StudyRange, type Track } from '../utils/v7Ledger';
 import { v7Archive } from '../utils/v7Archive';
+import type { TitanImport, TitanWorkspace } from '../useTitanWorkspace';
+import type { BatchMatchItem } from '../types/fortuneActuary';
+import { sharedScores } from '../utils/sharedFixtures';
 
 const button = 'rounded-lg border border-slate-700 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40 cursor-pointer';
 const panel = 'rounded-xl border border-slate-800 bg-slate-900/80 p-4';
@@ -137,16 +140,17 @@ function Fixture({ entry }: { entry: Entry }) {
 }
 
 type DeskProps = {
-  initialText:string;
-  consume:()=>void;
-  day:string;
-  setDay:(day:string)=>void;
+  workspace:TitanWorkspace;
+  queue:BatchMatchItem[];
+  onSelectDay:(day:string)=>void;
+  onImport:(batch:TitanImport)=>Promise<void>;
   onWorkbench:(snapshots:Snapshot[],target:'report'|'batch')=>void;
 };
-export default function V7Desk({ initialText, consume, day, setDay, onWorkbench }: DeskProps) {
-  const [entries,setEntries] = useState<Entry[]>([]);
+export default function V7Desk({ workspace, queue, onImport, onWorkbench, onSelectDay }: DeskProps) {
+  const {entries, day, lastImport} = workspace;
   const [message,setMessage] = useState('');
-  const [pending,setPending] = useState(false);
+  const [busy,setBusy] = useState(false);
+  const pending = busy || workspace.pending;
   const [input,setInput] = useState('');
   const [mode,setMode] = useState<'snapshot'|'score'>('snapshot');
   const [preview,setPreview] = useState<Entry[]>([]);
@@ -156,6 +160,7 @@ export default function V7Desk({ initialText, consume, day, setDay, onWorkbench 
   const selected = days.includes(day) ? day : days[0] || '';
   const rows = useMemo(() => entries.filter(e => e.snapshot.day === selected)
     .sort((a,b) => a.decision.section - b.decision.section || a.snapshot.kickoff - b.snapshot.kickoff),[entries,selected]);
+  const suggestedScores = useMemo(()=>sharedScores(rows,queue,selected).v7,[rows,queue,selected]);
   const totals = useMemo(() => ledger(entries),[entries]);
   const daily = useMemo(() => ledger(rows),[rows]);
   const [all,setAll] = useState(true);
@@ -166,46 +171,26 @@ export default function V7Desk({ initialText, consume, day, setDay, onWorkbench 
   const error = (e:unknown) => setMessage(e instanceof Error ? e.message : '档案操作失败，请检查存储空间');
   function reset() { setPreview([]); setOddsPreview([]); setMessage(''); setInput(''); }
   useEffect(() => {
-    let live = true;
-    v7Archive().then(data => { if (live) setEntries(data); }).catch(error);
-    return () => { live = false; };
-  }, []);
-  async function importFile(text: string) {
-    setPending(true);
-    setOddsPreview([]);
-    setChanges([]);
+    if (!lastImport) return;
+    setOddsPreview(lastImport.previews);
+    setChanges(lastImport.changes);
+    setInput('');
+    setPreview([]);
+    setMessage('');
+    setLimit(30);
+    setPreviewLimit(30);
+    setMode('snapshot');
+  },[lastImport]);
+
+  async function importFile(text:string) {
+    setMessage('');
     try {
-      const { snapshots, previews:incomplete } = readTitanImport(text);
-      setOddsPreview(incomplete);
-      setPreviewLimit(30);
-      setPreview([]);
-      setMode('snapshot');
-      if (!snapshots.length) {
-        setMessage('原始数据不完整，本次仅预览，未修改定盘和复盘档案。');
-        return;
-      }
-      const latest = snapshots.map(s => s.day).sort().at(-1)!;
-      let imported: Entry[] = [];
-      const data = await v7Archive(previous => {
-        imported = mergeBatch(previous,snapshots);
-        return imported;
-      });
-      setEntries(data);
-      setDay(latest);
-      setLimit(30);
-      const importedAt = new Map(snapshots.map(s => [s.id,s.at]));
-      setChanges(imported.filter(e => e.changed && importedAt.get(e.snapshot.id) === e.snapshot.at));
-      const locked = imported.filter(e => e.decision.section < 4).length;
-      const early = imported.filter(e => e.decision.section === 4).length;
-      const notes = [...new Set(imported.map(e=>e.note).filter(n => /重复|旧时点|保留|隔离/.test(n)))];
-      setMessage(['已核对 ' + imported.length + ' 场，定盘 ' + locked + ' 场，观察 ' + early + ' 场，剥离 ' + (imported.length-locked-early) + ' 场',...notes].join(' · '));
-      setInput('');
-    } catch (e) { error(e); }
-    finally { setPending(false); }
+      await onImport(readTitanImport(text));
+    } catch (e) {
+      setInput(text);
+      error(e);
+    }
   }
-  useEffect(() => {
-    if (initialText) { consume(); void importFile(initialText); }
-  },[initialText]);
 
   function previewScores(text:string) {
     setInput(text);
@@ -219,7 +204,7 @@ export default function V7Desk({ initialText, consume, day, setDay, onWorkbench 
     } catch (e) { error(e); }
   }
   async function confirmScores() {
-    setPending(true);
+    setBusy(true);
     try {
       const data = await v7Archive(current => {
         const index = new Map(current.map(row => [row.snapshot.id,row]));
@@ -229,12 +214,12 @@ export default function V7Desk({ initialText, consume, day, setDay, onWorkbench 
           return row;
         });
       });
-      setEntries(data);
+      workspace.displayArchive(data);
       setMessage('已按 90 分钟赛果核销 ' + preview.length + ' 场');
       setPreview([]);
       setInput('');
     } catch(e) { error(e); }
-    finally { setPending(false); }
+    finally { setBusy(false); }
   }
 
   return <div className="mx-auto max-w-5xl space-y-5 text-slate-100">
@@ -242,15 +227,15 @@ export default function V7Desk({ initialText, consume, day, setDay, onWorkbench 
       <div><h1 className="text-xl font-bold">V7 定盘与复盘</h1>
         <p className="mt-1 text-xs text-slate-400">北京时间 · 球探逐家快照 · 每笔 1.00u · 亚指独立留档</p></div>
       {!!days.length && <select aria-label="V7 销售日" className={button + ' bg-slate-900'} value={selected} disabled={pending}
-        onChange={e=>{setDay(e.target.value); reset(); setLimit(30); setChanges([]);}}>
+        onChange={e=>{onSelectDay(e.target.value); reset(); setLimit(30); setChanges([]);}}>
         {days.map(day=><option key={day} value={day}>{day} 销售日</option>)}</select>}
     </div>
     <section className={panel + ' space-y-3'}>
       <div className="flex flex-wrap gap-2">
-        <button className={button + (mode === 'snapshot' ? ' bg-teal-900' : '')} onClick={()=>{setMode('snapshot');reset();}}><FileUp className="mr-2 inline size-4"/>早晚盘对撞</button>
-        <button className={button + (mode === 'score' ? ' bg-teal-900' : '')} onClick={()=>{setMode('score');reset();}}><ClipboardCheck className="mr-2 inline size-4"/>赛果核销</button>
+        <button disabled={pending} className={button + (mode === 'snapshot' ? ' bg-teal-900' : '')} onClick={()=>{setMode('snapshot');reset();}}><FileUp className="mr-2 inline size-4"/>早晚盘对撞</button>
+        <button disabled={pending} className={button + (mode === 'score' ? ' bg-teal-900' : '')} onClick={()=>{setMode('score');reset();}}><ClipboardCheck className="mr-2 inline size-4"/>赛果核销</button>
       </div>
-      <p className="text-xs leading-5 text-slate-400">{mode === 'snapshot' ? '直接上传新版抓取.md 或球探数据.json。缺少 JSON 时，也可从 snapshots/titan007/ 同批次目录选择 capture.json 或合并快照.json。相同场次自动对撞，超过 6 小时仅观察。' :
+      <p className="text-xs leading-5 text-slate-400">{mode === 'snapshot' ? '上传抓取.md、球探数据.json、capture.json 或合并快照.json，各分析页面自动共用盘赔。V7 按逐家数据核验，缺少即时概率的旧版 MD 仅供预览。' :
         '仅核销所选销售日的完赛比分，含补时，不含加时和点球。可上传赛果.md，或逐行输入 T球探编号 2:1、主队 2:1 客队。'}</p>
       <div className="flex flex-wrap gap-2">
         <label className={button + ' bg-emerald-500 !text-slate-950'}>{mode === 'snapshot' ? '导入球探快照' : '读取赛果文件'}
@@ -258,20 +243,25 @@ export default function V7Desk({ initialText, consume, day, setDay, onWorkbench 
             onChange={async e=>{
               const file=e.target.files?.[0]; e.target.value='';
               if (!file) return;
+              reset();
+              setBusy(true);
               try {
                 const text=await file.text();
                 if (mode === 'snapshot') await importFile(text); else previewScores(text);
-              } catch(e) { error(e); }
+              } catch(e) { error(e); } finally { setBusy(false); }
             }}/></label>
         <button className={button} disabled={pending || !input.trim()} onClick={()=>mode === 'snapshot' ? importFile(input) : previewScores(input)}>{mode === 'snapshot'?'导入粘贴内容':'预览核销'}</button>
       </div>
-      <textarea className="w-full rounded-lg bg-slate-950 p-3 text-xs" rows={3} aria-label="V7 导入内容" value={input}
+      {mode==='score' && suggestedScores && <button className={button} disabled={pending} onClick={()=>previewScores(suggestedScores)}>
+        预览复盘进化已录比分（{suggestedScores.split('\n').length} 场）
+      </button>}
+      <textarea disabled={pending} className="w-full rounded-lg bg-slate-950 p-3 text-xs" rows={3} aria-label="V7 导入内容" value={input}
         placeholder={mode === 'snapshot'?'也可粘贴球探快照原文':'每行一场，例如 T3120478 2:1'} onChange={e=>{setInput(e.target.value);setPreview([]);setOddsPreview([]);setMessage('');}}/>
       {message && <p role="status" className="text-sm text-amber-300">{message}</p>}
       {!!oddsPreview.length && <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-amber-300">原始报价 · {oddsPreview.length} 场不参与 V7 定盘和入账</h2>
-          <button className={button} onClick={()=>onWorkbench(oddsPreview,'batch')}>用旧版分析预览场次</button>
+          <button className={button} onClick={()=>onWorkbench(oddsPreview,'batch')}>查看批量矩阵</button>
         </div>
         {oddsPreview.slice(0,previewLimit).map(s=><OddsPreview key={s.id} snapshot={s}/>)}
         {oddsPreview.length>previewLimit && <button className={button} onClick={()=>setPreviewLimit(previewLimit+30)}>查看更多报价</button>}
@@ -284,11 +274,11 @@ export default function V7Desk({ initialText, consume, day, setDay, onWorkbench 
     </section>
     {!!rows.length && <div className="flex flex-wrap items-center gap-2 rounded-xl border border-teal-900/60 bg-teal-950/20 p-3 text-xs">
       <div className="mr-auto">
-        <h2 className="font-semibold text-teal-300">旧版工作台 · {selected}</h2>
-        <p className="mt-1 text-slate-400">复制当日盘赔到旧版队列，按旧版规则独立分析。比分、定盘和盈亏留在 V7。</p>
+        <h2 className="font-semibold text-teal-300">分析队列 · {selected}</h2>
+        <p className="mt-1 text-slate-400">可将这个销售日的历史盘赔补入队列，已锁定的场次保留原记录。</p>
       </div>
-      <button disabled={pending} className={button} onClick={()=>onWorkbench(rows.map(e=>e.snapshot),'report')}>三维测谎</button>
-      <button disabled={pending} className={button} onClick={()=>onWorkbench(rows.map(e=>e.snapshot),'batch')}>批量矩阵</button>
+      <button disabled={pending} className={button} onClick={()=>onWorkbench(rows.map(e=>e.snapshot),'report')}>载入当日并查看三维测谎</button>
+      <button disabled={pending} className={button} onClick={()=>onWorkbench(rows.map(e=>e.snapshot),'batch')}>载入当日并查看矩阵</button>
     </div>}
     <div className="flex flex-wrap justify-between gap-2 text-sm">
       <h2 className="font-semibold">{all?'V7 累计':'本销售日'} · 已核销 {books.settled} 场</h2>

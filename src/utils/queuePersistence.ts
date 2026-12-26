@@ -1,4 +1,5 @@
 import type { BatchMatchItem } from '../types/fortuneActuary';
+import { encodeArchiveJson } from './archiveCodec';
 
 export const QUEUE_STORAGE_KEY = 'fortune_actuary_batch_queue_v2';
 
@@ -22,10 +23,11 @@ export function createQueueWriter(initial: BatchMatchItem[], initialRaw: string 
         throw new Error('此页无法确认队列仍是最新版本。请先导出本页备份，再刷新以载入已保存的队列。');
       }
       const json = JSON.stringify(queue);
-      storage.setItem(QUEUE_STORAGE_KEY, json);
-      baseline = json;
+      const stored = json.length > 250_000 ? encodeArchiveJson(json) : json;
+      storage.setItem(QUEUE_STORAGE_KEY, stored);
+      baseline = stored;
       savedQueue = queue;
-      return json;
+      return stored;
     },
   };
 }

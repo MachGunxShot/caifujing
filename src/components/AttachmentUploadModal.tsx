@@ -16,7 +16,8 @@ import {
 import { parseImageMatch } from '../utils/importValidation';
 import { FullMatchData } from '../types/fortuneActuary';
 import { parseBatchMatchesFromText, SAMPLE_BATCH_CSV, SAMPLE_BATCH_MARKDOWN } from '../utils/textParser';
-import { isTitanFile, readTitanImport, type Snapshot } from '../utils/titanSnapshot';
+import { isTitanFile, readTitanImport } from '../utils/titanSnapshot';
+import type { TitanImport } from '../useTitanWorkspace';
 import { workbenchIssue } from '../utils/titanWorkbench';
 
 interface AttachmentUploadModalProps {
@@ -24,9 +25,8 @@ interface AttachmentUploadModalProps {
   onClose: () => void;
   onImageAnalyzed: (extractedData: FullMatchData, aiAnalysis: string, geminiModel?: string) => void;
   onBatchImported: (matches: FullMatchData[]) => void;
-  onTitanImported: (text: string) => void;
-  defaultTarget: 'v7' | 'report' | 'batch';
-  onWorkbench: (snapshots:Snapshot[], target:'report'|'batch')=>void;
+  onTitanImported: (batch:TitanImport) => Promise<void>;
+  pending:boolean;
 }
 
 export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
@@ -35,12 +35,11 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
   onImageAnalyzed,
   onBatchImported,
   onTitanImported,
-  defaultTarget,
-  onWorkbench,
+  pending,
 }) => {
   const [activeTab, setActiveTab] = useState<'image' | 'batch' | 'architecture'>('batch');
-  const [target,setTarget] = useState(defaultTarget);
-  const [titanRows,setTitanRows] = useState<Snapshot[]>([]);
+  const [titanBatch,setTitanBatch] = useState<TitanImport>();
+  const titanRows = React.useMemo(()=>titanBatch ? [...titanBatch.snapshots,...titanBatch.previews] : [],[titanBatch]);
   const available = React.useMemo(()=>titanRows.filter(s=>!workbenchIssue(s)).length,[titanRows]);
   const [isDragging, setIsDragging] = useState(false);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
@@ -53,11 +52,11 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
   const [modalError, setModalError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const batchFileInputRef = useRef<HTMLInputElement>(null);
+  const fileRead = useRef(0);
 
   // Global clipboard paste listener when modal is open
   useEffect(() => {
     if (!isOpen) return;
-    setTarget(defaultTarget);
     setActiveTab('batch');
     setModalError(null);
 
@@ -79,7 +78,7 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
 
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [isOpen,defaultTarget]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -133,8 +132,9 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
 
   const handleBatchTextChange = (text: string) => {
     setModalError(null);
+    fileRead.current++;
     setBatchRawText(text);
-    setTitanRows([]);
+    setTitanBatch(undefined);
     if (/^#\s*球探补抓/.test(text.trim()) && text.includes('示例公司即时主/平/客')) {
       setParsedPreviewCount(0);
       setModalError('这是欧指摘要，缺少逐家亚指和大小球。请选三板块完整的抓取文件。');
@@ -143,7 +143,7 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
     if (isTitanFile(text)) {
       try {
         const { snapshots, previews } = readTitanImport(text);
-        setTitanRows([...snapshots,...previews]);
+        setTitanBatch({snapshots,previews});
         setParsedPreviewCount(snapshots.length + previews.length);
       } catch (error) {
         setParsedPreviewCount(0);
@@ -156,22 +156,35 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
   };
 
   const handleBatchFileSelect = (file: File) => {
+    const request = ++fileRead.current;
+    setParsedPreviewCount(0);
+    setTitanBatch(undefined);
     const reader = new FileReader();
     reader.onload = (e) => {
       const content = e.target?.result as string;
-      handleBatchTextChange(content);
+      if (request === fileRead.current) handleBatchTextChange(content);
+    };
+    reader.onerror = () => {
+      if (request === fileRead.current) setModalError('文件读取失败，请重新选择。');
     };
     reader.readAsText(file);
   };
 
-  const handleBatchSubmit = () => {
+  const handleBatchSubmit = async () => {
     if (titan) {
-      if (target==='v7') onTitanImported(batchRawText);
-      else onWorkbench(titanRows,target);
-      setTitanRows([]);
-      setBatchRawText('');
-      setParsedPreviewCount(0);
-      onClose();
+      if (!titanBatch || isProcessing || pending) return;
+      setIsProcessing(true);
+      try {
+        await onTitanImported(titanBatch);
+        setTitanBatch(undefined);
+        setBatchRawText('');
+        setParsedPreviewCount(0);
+        onClose();
+      } catch (error) {
+        setModalError(error instanceof Error ? error.message : '导入失败，请重试');
+      } finally {
+        setIsProcessing(false);
+      }
       return;
     }
     const matches = parseBatchMatchesFromText(batchRawText);
@@ -432,21 +445,13 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
               </div>
 
               {titan ? (
-                <fieldset className="space-y-2 rounded-xl border border-teal-800 bg-teal-950/30 p-3 text-xs text-teal-200">
-                  <legend className="px-1 font-semibold">球探盘赔导入位置</legend>
-                  <div className="flex flex-wrap gap-4">
-                    {(['report','batch','v7'] as const).map(key=><label key={key} className="flex cursor-pointer items-center gap-1.5">
-                      <input type="radio" name="titan-target" value={key} checked={target===key} onChange={()=>setTarget(key)} className="accent-teal-400"/>
-                      {key==='report'?'三维测谎':key==='batch'?'批量矩阵':'V7 定盘'}
-                    </label>)}
-                  </div>
-                  <p className="leading-5 text-slate-300">{target==='v7'
-                    ? '逐家核验，缺即时概率的旧版 MD 仅预览。可选同批次 capture.json 或合并快照.json。'
-                    : '旧版共用队列，按欧赔均值、亚指和大小球主盘均水分析，不影响 V7。可载入 '+available+' 场。'}</p>
-                  {target!=='v7' && available<titanRows.length && <p className="text-amber-300">
-                    跳过 {titanRows.length-available} 场 · {titanRows.filter(s=>workbenchIssue(s)).slice(0,2).map(s=>'T'+s.id+' '+workbenchIssue(s)).join(' · ')}
+                <div className="space-y-1 rounded-xl border border-teal-800 bg-teal-950/30 p-3 text-xs text-teal-200">
+                  <strong>一次导入，所有板块共用</strong>
+                  <p>分析队列可用 {available} 场 · V7 核验 {titanBatch?.snapshots.length ?? 0} 场 · 仅预览 {titanBatch?.previews.length ?? 0} 场</p>
+                  {available<titanRows.length && <p className="text-amber-300">
+                    分析队列跳过 {titanRows.length-available} 场 · {titanRows.filter(s=>workbenchIssue(s)).slice(0,2).map(s=>'T'+s.id+' '+workbenchIssue(s)).join(' · ')}
                   </p>}
-                </fieldset>
+                </div>
               ) : <div className="space-y-1.5">
                 <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2 flex items-center justify-between text-xs text-amber-300">
                   <div className="flex items-center gap-2">
@@ -488,7 +493,7 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
                     <span>成功解析 {parsedPreviewCount} 场比赛数据</span>
                   </div>
                   <span className="text-[11px] text-slate-400">
-                    {titan && target==='v7' ? '球探快照将在 V7 定盘中逐场核验' : '三维测谎与批量矩阵共用队列'}
+                    {titan ? 'V7 和分析队列各自保留锁盘记录' : '各分析页面共用此队列'}
                   </span>
                 </div>
               )}
@@ -503,12 +508,12 @@ export const AttachmentUploadModal: React.FC<AttachmentUploadModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={parsedPreviewCount === 0 || (titan && target!=='v7' && !available)}
+                  disabled={parsedPreviewCount === 0 || isProcessing || pending}
                   onClick={handleBatchSubmit}
                   className="px-5 py-2 text-xs font-bold text-slate-950 bg-emerald-500 hover:bg-emerald-400 rounded-lg transition-colors disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
                 >
                   <Layers className="w-3.5 h-3.5" />
-                  <span>{titan ? target==='v7'?'导入 V7 定盘':target==='report'?'导入三维测谎':'导入批量矩阵' : '导入批处理队列'} ({titan && target!=='v7'?available:parsedPreviewCount} 场)</span>
+                  <span>{isProcessing || pending ? '正在导入…' : titan ? '导入并同步各板块' : '导入批处理队列'} ({parsedPreviewCount} 场)</span>
                 </button>
               </div>
             </div>

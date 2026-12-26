@@ -1,3 +1,5 @@
+import { selectedFixture, sharedScores } from '../utils/sharedFixtures';
+import type { Entry } from '../utils/coreRulesV7';
 import { SimulatedSettlement } from './SimulatedSettlement';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
@@ -99,6 +101,8 @@ import {
 } from '../utils/salesDayUtils';
 
 interface ReviewEvolutionViewProps {
+  entries:Entry[];
+  preferredDay:string;
   queue: BatchMatchItem[];
   currentMatch: FullMatchData;
   currentReport: AnalysisReportResult;
@@ -124,6 +128,8 @@ const salesDatesCompatible = (
 
 export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
   queue,
+  entries,
+  preferredDay,
   currentMatch,
   currentReport,
   onUpdateQueue,
@@ -151,46 +157,17 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
 
   // Review Form States (Single vs Batch)
   const [reviewEntryMode, setReviewEntryMode] = useState<'batch' | 'single'>('batch');
-  const [selectedMatchId, setSelectedMatchId] = useState<string>('current');
-  const [actualHomeScore, setActualHomeScore] = useState<number>(2);
-  const [actualAwayScore, setActualAwayScore] = useState<number>(1);
-  const [incidents, setIncidents] = useState<string>('');
-  const [isReviewing, setIsReviewing] = useState<boolean>(false);
+  const matchingQueueItem = useMemo(()=>selectedFixture(queue,currentMatch),[queue,currentMatch]);
+  const selectedMatchId = matchingQueueItem?.id ?? 'current';
+  const [actualHomeScore, setActualHomeScore] = useState<number | ''>('');
+  const [actualAwayScore, setActualAwayScore] = useState<number | ''>('');
+  const [incidents, setIncidents] = useState('');
+  const [isReviewing, setIsReviewing] = useState(false);
   const [latestReviewResult, setLatestReviewResult] = useState<PostMatchReview | null>(null);
-
-  // Sync selection with global app state
-  const handleMatchDropdownChange = (id: string) => {
-    setSelectedMatchId(id);
-    if (id !== 'current') {
-      const found = queue.find((q) => q.id === id);
-      if (found) {
-        if (onSelectMatch) {
-          onSelectMatch(found.data);
-        }
-        if (found.review) {
-          setActualHomeScore(found.review.actualHomeScore);
-          setActualAwayScore(found.review.actualAwayScore);
-          setIncidents(found.review.matchIncidents || '');
-        } else if (found.finalScore) {
-          const parts = found.finalScore.split(/[-:：]/);
-          if (parts.length === 2) {
-            setActualHomeScore(parseInt(parts[0], 10) || 0);
-            setActualAwayScore(parseInt(parts[1], 10) || 0);
-          }
-        }
-      }
-    } else {
-      const currentRev = reviews.find(
-        (r) =>
-          r.matchData?.matchInfo?.homeTeam === currentMatch.matchInfo.homeTeam &&
-          r.matchData?.matchInfo?.awayTeam === currentMatch.matchInfo.awayTeam
-      );
-      if (currentRev) {
-        setActualHomeScore(currentRev.actualHomeScore);
-        setActualAwayScore(currentRev.actualAwayScore);
-        setIncidents(currentRev.matchIncidents || '');
-      }
-    }
+  const reviewRequest = useRef<AbortController | null>(null);
+  const handleMatchDropdownChange = (id:string) => {
+    const found = queue.find(item=>item.id===id);
+    if (found) onSelectMatch?.(found.data);
   };
 
   // Batch Match Results Recognition States
@@ -204,6 +181,11 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
   const [batchReviewSummary, setBatchReviewSummary] = useState<string | null>(null);
   const [batchSyncToCoreRules, setBatchSyncToCoreRules] = useState<boolean>(true);
   const [batchTargetSalesDate, setBatchTargetSalesDate] = useState<string>('');
+  const scoreDays = useMemo(()=>[...new Set(entries.filter(e=>e.score).map(e=>e.snapshot.day))].sort().reverse(),[entries]);
+  const [scoreDay,setScoreDay] = useState('');
+  const selectedDay = scoreDays.includes(scoreDay) ? scoreDay :
+    scoreDays.includes(preferredDay) ? preferredDay : scoreDays[0];
+  const confirmed = useMemo(()=>sharedScores(entries,queue,selectedDay).review,[entries,queue,selectedDay]);
   const scoreFileInputRef = useRef<HTMLInputElement>(null);
   const markdownFileInputRef = useRef<HTMLInputElement>(null);
   const [uploadedMarkdownName, setUploadedMarkdownName] = useState<string | null>(null);
@@ -863,9 +845,13 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
   }, [activeSubTab, reviewEntryMode, batchInputType, queue, currentMatch]);
 
   // Handle Score Screenshot Upload & OCR
+  const scoreRead = useRef(0);
   const handleScoreImageUpload = async (file: File) => {
+    const request = ++scoreRead.current;
+    setParsedScores([]);
     const reader = new FileReader();
     reader.onload = async () => {
+      if (request!==scoreRead.current) return;
       const base64 = reader.result as string;
       setBatchScreenshot(base64);
       setIsExtractingScores(true);
@@ -889,6 +875,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
         });
 
         const resJson = await resp.json();
+        if (request!==scoreRead.current) return;
         if (resJson.success && Array.isArray(resJson.scores) && resJson.scores.length > 0) {
           setParsedScores(resJson.scores);
         } else {
@@ -898,7 +885,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
         console.error('Score recognition error:', err);
         setOcrNotice('比分截图识别请求失败，请检查网络连接或改用文本识别。');
       } finally {
-        setIsExtractingScores(false);
+        if (request===scoreRead.current) setIsExtractingScores(false);
       }
     };
     reader.readAsDataURL(file);
@@ -907,8 +894,12 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
   // Handle Markdown / Text file upload and instant parsing
   const handleMarkdownFileUpload = (file: File) => {
     if (!file) return;
+    const request = ++scoreRead.current;
+    setIsExtractingScores(false);
+    setParsedScores([]);
     const reader = new FileReader();
     reader.onload = (e) => {
+      if (request!==scoreRead.current) return;
       const text = (e.target?.result as string) || '';
       setBatchRawText(text);
       setUploadedMarkdownName(file.name);
@@ -937,6 +928,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
 
   // Handle Text/Markdown/Table Score Recognition
   const handleRecognizeTextScores = () => {
+    setParsedScores([]);
     if (!batchRawText.trim()) return;
     setBatchReviewSummary(null);
     const candidateList = [
@@ -1012,6 +1004,11 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
   // Batch Execute Review of all parsed scores
   const handleBatchExecuteReview = async () => {
     if (parsedScores.length === 0) return;
+    const synced = parsedScores.filter(row=>row.id?.startsWith('v7-'));
+    if (synced.some(row=>!confirmed.some(source=>source.id===row.id && source.matchedId===row.matchedId && source.matchTime===row.matchTime))) {
+      setBatchReviewSummary('档案或销售日已变化，请重新预览 V7 比分。');
+      return;
+    }
     setIsBatchReviewing(true);
     setBatchReviewSummary(null);
 
@@ -1184,7 +1181,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
 
         if (matchedIdx >= 0) {
           updatedQueue[matchedIdx] = {
-            ...updatedQueue[matchedIdx],
+            ...(recordedItem ?? updatedQueue[matchedIdx]),
             isReviewed: true,
             finalScore: finalScoreStr,
             isLocked: true,
@@ -1234,24 +1231,8 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
 
   const activeRulesCount = rules.filter((r) => r.isActive).length;
 
-  // Selected match for review
-  const activeReviewInput: FullMatchData =
-    selectedMatchId === 'current'
-      ? currentMatch
-      : queue.find((q) => q.id === selectedMatchId)?.data || currentMatch;
-
-  const activeReviewQueueMatches = queue.filter((item) =>
-    item.data === activeReviewInput || (
-      item.data?.matchInfo?.homeTeam === activeReviewInput.matchInfo.homeTeam &&
-      item.data?.matchInfo?.awayTeam === activeReviewInput.matchInfo.awayTeam &&
-      item.data?.matchInfo?.matchTime === activeReviewInput.matchInfo.matchTime
-    )
-  );
-  const matchingQueueItem = selectedMatchId !== 'current'
-    ? queue.find((item) => item.id === selectedMatchId)
-    : activeReviewQueueMatches.length === 1 ? activeReviewQueueMatches[0] : undefined;
   const activeReviewQueueItem = matchingQueueItem ? sealQueuePrediction(matchingQueueItem, Date.now()) : undefined;
-  const activeReviewMatchData = activeReviewQueueItem?.predictionSnapshot ? activeReviewQueueItem.data : activeReviewInput;
+  const activeReviewMatchData = activeReviewQueueItem?.predictionSnapshot ? activeReviewQueueItem.data : currentMatch;
   const matchingActiveReviews = useMemo(() => reviews.filter((rev) =>
     rev.matchData?.matchInfo?.homeTeam === activeReviewMatchData.matchInfo.homeTeam &&
     rev.matchData?.matchInfo?.awayTeam === activeReviewMatchData.matchInfo.awayTeam &&
@@ -1268,8 +1249,23 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
     : selectedMatchId === 'current' ? currentReport
     : activeReviewQueueItem?.report || generateActuarialRuleReport(activeReviewMatchData);
 
-  // Execute Review & Lesson Extraction
+  useEffect(() => {
+    const pair = (existingActiveReview?.actualScore || matchingQueueItem?.finalScore || '').match(/^(\d+)\s*[-:：]\s*(\d+)$/);
+    setActualHomeScore(pair ? Number(pair[1]) : '');
+    setActualAwayScore(pair ? Number(pair[2]) : '');
+    setIncidents(existingActiveReview?.matchIncidents ?? '');
+    setLatestReviewResult(previous=>previous?.id===existingActiveReview?.id ? previous : null);
+    setIsReviewing(false);
+    return () => reviewRequest.current?.abort();
+  },[currentMatch,selectedMatchId,existingActiveReview?.actualScore]);
+
+  // A slow response for another fixture must never replace the current queue.
+  useEffect(()=>()=>reviewRequest.current?.abort(),[queue]);
+  const validScores = [actualHomeScore,actualAwayScore].every(n=>n!=='' && Number.isInteger(n) && n>=0 && n<=20);
   const handleExecuteReview = async () => {
+    if (actualHomeScore==='' || actualAwayScore==='' || !validScores) return;
+    const controller = new AbortController();
+    reviewRequest.current = controller;
     setIsReviewing(true);
 
     try {
@@ -1277,6 +1273,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
       let aiDissectionData = null;
       try {
         const resp = await fetch('/api/review', {
+          signal:controller.signal,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1292,8 +1289,10 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
           aiDissectionData = resJson.aiDissection;
         }
       } catch (err) {
+        if (controller.signal.aborted) return;
         console.warn('AI review fallback:', err);
       }
+      if (controller.signal.aborted) return;
 
       // 2. 基准复盘：以导入时间戳与已确认销售日为锚，避免历史场次被改判到今天的销售日
       const localReview = buildPostMatchReview(
@@ -1383,7 +1382,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
 
       onUpdateQueue(updated);
     } finally {
-      setIsReviewing(false);
+      if (reviewRequest.current === controller) setIsReviewing(false);
     }
   };
 
@@ -2117,7 +2116,13 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
                     <textarea
                       rows={5}
                       value={batchRawText}
-                      onChange={(e) => setBatchRawText(e.target.value)}
+                      onChange={e=>{
+                        scoreRead.current++;
+                        setIsExtractingScores(false);
+                        setBatchRawText(e.target.value);
+                        setParsedScores([]);
+                        setMarkdownFeedback(null);
+                      }}
                       placeholder={`支持直接粘贴或拖拽/上传 .md 文件：
 1. Markdown 标题或列表：
    - 瑞士 1-0 斯洛文尼亚 (点球)
@@ -2145,6 +2150,27 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
                   </div>
                 </div>
               )}
+
+              {!!scoreDays.length && <div className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-950 p-3 text-xs">
+                <label>V7 已核销比分
+                  <select value={selectedDay} className="ml-2 rounded border border-slate-700 bg-slate-900 p-2"
+                    onChange={e=>{setScoreDay(e.target.value);setParsedScores([]);}}>
+                    {scoreDays.map(day=><option key={day}>{day}</option>)}
+                  </select>
+                </label>
+                <button disabled={!confirmed.length || isBatchReviewing} type="button"
+                  className="rounded bg-teal-900 px-3 py-2 text-teal-200 disabled:opacity-50"
+                  onClick={()=>{
+                    setBatchRawText('');
+                    setUploadedMarkdownName(null);
+                    setBatchReviewSummary(null);
+                    setMarkdownFeedback(null);
+                    scoreRead.current++;
+                    setIsExtractingScores(false);
+                    setParsedScores(confirmed);
+                  }}>预览待复盘比分（{confirmed.length} 场）</button>
+                <span className="text-slate-400">仅匹配队列中同一场尚未复盘的比赛</span>
+              </div>}
 
               {/* Parsed Scores Table & Verification Panel */}
               {parsedScores.length > 0 && (
@@ -2350,12 +2376,9 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
                       onChange={(e) => handleMatchDropdownChange(e.target.value)}
                       className="bg-slate-950 border border-slate-800 rounded px-2.5 py-1 text-xs text-emerald-400 font-bold focus:outline-none cursor-pointer"
                     >
-                      <option value="current">
-                        当前精算台：{currentMatch.matchInfo.homeTeam} vs {currentMatch.matchInfo.awayTeam}
-                        {reviews.some((r) => r.matchData?.matchInfo?.homeTeam === currentMatch.matchInfo.homeTeam && r.matchData?.matchInfo?.awayTeam === currentMatch.matchInfo.awayTeam)
-                          ? ' [✅ 已复盘]'
-                          : ' [⏳ 待复盘]'}
-                      </option>
+                      {selectedMatchId==='current' && <option value="current">
+                        当前精算台 · {currentMatch.matchInfo.homeTeam} vs {currentMatch.matchInfo.awayTeam}
+                      </option>}
                       {queue.map((q, idx) => {
                         const isDone = q.isReviewed || q.review;
                         const mTime = q.data.matchInfo.matchTime || '临场';
@@ -2404,20 +2427,8 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
 
               {/* Match Existing Review Status Notice */}
               {(() => {
-                const isCurrent = selectedMatchId === 'current';
-                const queueItem = !isCurrent ? queue.find((q) => q.id === selectedMatchId) : null;
-                const existingReview =
-                  queueItem?.review ||
-                  (queueItem?.isReviewed && queueItem.finalScore ? { actualScore: queueItem.finalScore } : null) ||
-                  reviews.find((r) => {
-                    const h = activeReviewMatchData.matchInfo.homeTeam;
-                    const a = activeReviewMatchData.matchInfo.awayTeam;
-                    return (
-                      r.matchData?.matchInfo?.homeTeam === h &&
-                      r.matchData?.matchInfo?.awayTeam === a
-                    );
-                  });
-
+                const existingReview = existingActiveReview ||
+                  (matchingQueueItem?.isReviewed && matchingQueueItem.finalScore ? {actualScore:matchingQueueItem.finalScore} : undefined);
                 if (existingReview) {
                   return (
                     <div className="bg-emerald-950/40 border border-emerald-500/40 rounded-lg p-2.5 flex items-center justify-between text-xs text-emerald-300">
@@ -2510,7 +2521,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
                         min={0}
                         max={20}
                         value={actualHomeScore}
-                        onChange={(e) => setActualHomeScore(parseInt(e.target.value, 10) || 0)}
+                        onChange={(e) => setActualHomeScore(e.target.value==='' ? '' : Number(e.target.value))}
                         className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-center text-lg font-black text-white font-mono"
                       />
                     </div>
@@ -2524,7 +2535,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
                         min={0}
                         max={20}
                         value={actualAwayScore}
-                        onChange={(e) => setActualAwayScore(parseInt(e.target.value, 10) || 0)}
+                        onChange={(e) => setActualAwayScore(e.target.value==='' ? '' : Number(e.target.value))}
                         className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-center text-lg font-black text-white font-mono"
                       />
                     </div>
@@ -2548,7 +2559,7 @@ export const ReviewEvolutionView: React.FC<ReviewEvolutionViewProps> = ({
                   <button
                     type="button"
                     onClick={handleExecuteReview}
-                    disabled={isReviewing}
+                    disabled={isReviewing || !validScores}
                     className="w-full py-3.5 px-4 rounded-xl bg-gradient-to-r from-emerald-500 via-teal-500 to-cyan-500 hover:from-emerald-400 text-slate-950 font-black text-xs shadow-lg shadow-emerald-500/25 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
                     {isReviewing ? (

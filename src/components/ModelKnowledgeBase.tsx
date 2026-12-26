@@ -1,4 +1,5 @@
-import React, { useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo } from 'react';
+import { selectedFixture } from '../utils/sharedFixtures';
 import {
   BookOpen,
   ShieldAlert,
@@ -66,7 +67,10 @@ export const ModelKnowledgeBase: React.FC<ModelKnowledgeBaseProps> = ({
     if (currentMatch && currentMatch.matchInfo.homeTeam) return 'single';
     return 'preset';
   });
-  const [selectedMatchId, setSelectedMatchId] = useState<string>('');
+  const hasQueue = batchQueue.length > 0;
+  useEffect(()=>{
+    if (hasQueue) setTopViewMode('batchShowcase');
+  },[hasQueue]);
   const [batchModelFilter, setBatchModelFilter] = useState<string>('ALL');
   const [copiedBatchSandbox, setCopiedBatchSandbox] = useState<boolean>(false);
 
@@ -328,16 +332,8 @@ export const ModelKnowledgeBase: React.FC<ModelKnowledgeBaseProps> = ({
 
   // Determine currently selected real match for live sandbox deduction
   const activeSelectedMatch = useMemo(() => {
-    if (selectedMatchId && batchQueue && batchQueue.length > 0) {
-      const found = batchQueue.find((b) => b.id === selectedMatchId);
-      if (found) return found;
-    }
-    if (batchQueue && batchQueue.length > 0) {
-      const matchInQueue = batchQueue.find(
-        (b) =>
-          b.data.matchInfo.homeTeam === currentMatch?.matchInfo.homeTeam &&
-          b.data.matchInfo.awayTeam === currentMatch?.matchInfo.awayTeam
-      );
+    if (batchQueue.length) {
+      const matchInQueue = selectedFixture(batchQueue,currentMatch);
       if (matchInQueue) return matchInQueue;
       return batchQueue[0];
     }
@@ -351,7 +347,7 @@ export const ModelKnowledgeBase: React.FC<ModelKnowledgeBaseProps> = ({
       };
     }
     return null;
-  }, [selectedMatchId, batchQueue, currentMatch, currentReport]);
+  }, [batchQueue, currentMatch, currentReport]);
 
   // Dynamic 4-Step Game Theory Sandbox Generator for ANY match
   const buildMatchSandbox = (
@@ -1427,10 +1423,9 @@ export const ModelKnowledgeBase: React.FC<ModelKnowledgeBaseProps> = ({
                     <div className="flex items-center gap-1.5">
                       <span className="text-[11px] text-slate-400">切换推演场次:</span>
                       <select
-                        value={selectedMatchId || activeSelectedMatch?.id || ''}
+                        value={activeSelectedMatch?.id || ''}
                         onChange={(e) => {
                           const val = e.target.value;
-                          setSelectedMatchId(val);
                           const found = batchQueue.find((b) => b.id === val);
                           if (found && onSelectMatch) {
                             onSelectMatch(found.data);
@@ -1440,7 +1435,7 @@ export const ModelKnowledgeBase: React.FC<ModelKnowledgeBaseProps> = ({
                       >
                         {batchQueue.map((b, i) => (
                           <option key={b.id} value={b.id}>
-                            #{i + 1} {b.data.matchInfo.homeTeam} vs {b.data.matchInfo.awayTeam} ({b.data.matchInfo.league || '联赛'})
+                            #{i + 1} {b.data.matchInfo.homeTeam} vs {b.data.matchInfo.awayTeam} ({b.data.matchInfo.matchTime || b.data.matchInfo.league || '联赛'})
                           </option>
                         ))}
                       </select>

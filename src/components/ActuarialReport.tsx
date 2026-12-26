@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { selectedFixture } from '../utils/sharedFixtures';
 import {
   ShieldAlert,
   Target,
@@ -88,14 +89,7 @@ export const ActuarialReport: React.FC<ActuarialReportProps> = ({
     }
   }, [batchQueue]);
 
-  const currentBatchItem = useMemo(() => {
-    return batchQueue.find(b=>b.data===matchData) ?? batchQueue.find(
-      (b) =>
-        b.data.matchInfo.matchTime === matchData.matchInfo.matchTime &&
-        b.data.matchInfo.homeTeam === matchData.matchInfo.homeTeam &&
-        b.data.matchInfo.awayTeam === matchData.matchInfo.awayTeam
-    );
-  }, [batchQueue, matchData]);
+  const currentBatchItem = useMemo(()=>selectedFixture(batchQueue,matchData), [batchQueue,matchData]);
 
   const confidenceShift = useMemo(() => {
     const hasDualOdds =

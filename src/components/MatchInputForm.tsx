@@ -10,6 +10,8 @@ import {
   Bookmark,
 } from 'lucide-react';
 import { FullMatchData } from '../types/fortuneActuary';
+import type { TitanImport } from '../useTitanWorkspace';
+import { isTitanFile, readTitanImport } from '../utils/titanSnapshot';
 import { parseNaturalTextOdds } from '../utils/textParser';
 import { PRESET_CASES } from '../utils/presetCases';
 
@@ -17,6 +19,7 @@ interface MatchInputFormProps {
   data: FullMatchData;
   onChange: (newData: FullMatchData) => void;
   onSubmit: () => void;
+  onTitanImport: (batch:TitanImport) => Promise<void>;
   onSaveSnapshot: () => string;
   isLoading: boolean;
   onSelectPreset: (preset: typeof PRESET_CASES[0]) => void;
@@ -41,6 +44,7 @@ export const MatchInputForm: React.FC<MatchInputFormProps> = ({
   data,
   onChange,
   onSubmit,
+  onTitanImport,
   onSaveSnapshot,
   isLoading,
   onSelectPreset,
@@ -52,8 +56,24 @@ export const MatchInputForm: React.FC<MatchInputFormProps> = ({
   const [snapshotMessage, setSnapshotMessage] = useState('');
   const [showPasteBox, setShowPasteBox] = useState(false);
 
-  const handleTextParse = () => {
-    if (!pasteText.trim()) return;
+  const [pasteError, setPasteError] = useState('');
+  const [importing, setImporting] = useState(false);
+  const handleTextParse = async () => {
+    if (!pasteText.trim() || importing) return;
+    setPasteError('');
+    if (isTitanFile(pasteText)) {
+      setImporting(true);
+      try {
+        await onTitanImport(readTitanImport(pasteText));
+        setPasteText('');
+        setShowPasteBox(false);
+      } catch (err) {
+        setPasteError(err instanceof Error ? err.message : '球探盘赔导入失败，请检查文件。');
+      } finally {
+        setImporting(false);
+      }
+      return;
+    }
     const parsed = parseNaturalTextOdds(pasteText, data);
     onChange({
       ...data,
@@ -162,13 +182,16 @@ export const MatchInputForm: React.FC<MatchInputFormProps> = ({
           <div className="space-y-2.5 pt-2.5 border-t border-slate-800">
             <textarea
               value={pasteText}
-              onChange={(e) => setPasteText(e.target.value)}
+              disabled={importing}
+              onChange={(e) => { setPasteText(e.target.value); setPasteError(''); }}
               placeholder="粘贴任意盘赔文本，例如：阿森纳 vs 切尔西 初盘半一0.92 临场一球0.82 欧赔 1.65 3.80 5.20 -> 1.48 4.20 7.00 大小球2.5"
               className="w-full bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-emerald-500/70 focus:ring-2 focus:ring-emerald-500/15 font-mono h-20"
             />
+            {pasteError && <p role="alert" className="text-xs text-amber-300">{pasteError}</p>}
             <div className="flex justify-end">
               <button
                 type="button"
+                disabled={importing}
                 onClick={handleTextParse}
                 className="px-3.5 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs rounded-md transition-colors cursor-pointer"
               >

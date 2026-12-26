@@ -15,7 +15,6 @@ import { generateActuarialRuleReport, compareEarlyVsLateConfidence } from './uti
 import {
   calculateSalesDate,
   calibrateReviewSalesDate,
-  getReviewSalesInfo,
   hasExplicitKickoffDate,
   parseKickoffDetails,
   isMatchBeforeOrAtCutoff,
@@ -24,6 +23,7 @@ import {
   extractKickoffTime,
 } from './utils/salesDayUtils';
 import {
+  indexReviewDays,
   getActiveExperiencePromptText,
   buildPostMatchReview,
   savePostMatchReview,
@@ -43,6 +43,9 @@ import { hasVerifiedSnapshot, sealQueuePrediction, snapshotKickoff } from './uti
 import { WorkbenchArchive } from './components/WorkbenchArchive';
 import { importWorkbench } from './utils/titanWorkbench';
 import type { Snapshot } from './utils/titanSnapshot';
+import { selectedFixture } from './utils/sharedFixtures';
+import { decodeArchiveJson } from './utils/archiveCodec';
+import { useTitanWorkspace, type TitanImport } from './useTitanWorkspace';
 const WORKSPACE_BACKUP_KEY = 'fortune_actuary_user_workspace';
 const MATCH_STORAGE_KEY = 'fortune_actuary_current_match_v2';
 const REPORT_STORAGE_KEY = 'fortune_actuary_current_report_v2';
@@ -155,32 +158,30 @@ function syncQueueWithSavedReviews(queue: BatchMatchItem[]): BatchMatchItem[] {
     const reviews = getPostMatchReviews();
     if (!reviews || reviews.length === 0) return sanitizedQueue;
 
+    const byId = new Map(reviews.map(review => [review.id,review]));
+    const byDay = indexReviewDays(reviews);
     return sanitizedQueue.map((item) => {
       // Refresh embedded copies from the authoritative archive after sales-day corrections.
       if (item.isReviewed && item.finalScore && item.review) {
-        const savedReview = reviews.find((review) => review.id === item.review!.id);
-        return savedReview ? { ...item, review: savedReview } : item;
+        const savedReview = byId.get(item.review.id);
+        return savedReview ? { ...item, review: savedReview, finalScore:savedReview.actualScore } : item;
       }
 
       const home = (item.data?.matchInfo?.homeTeam || '').trim();
       const away = (item.data?.matchInfo?.awayTeam || '').trim();
 
-      const matchedReview = reviews.find((r) => {
-        if (r.id === item.id || r.id === item.review?.id) return true;
-        if (hasExplicitKickoffDate(item.data?.matchInfo?.matchTime) &&
-            calculateSalesDate(item.data.matchInfo.matchTime, item.timestamp).salesDate !== getReviewSalesInfo(r).salesDate) return false;
-        const rHome = (r.matchData?.matchInfo?.homeTeam || '').trim();
-        const rAway = (r.matchData?.matchInfo?.awayTeam || '').trim();
-        return (
-          home &&
-          away &&
-          rHome &&
-          rAway &&
-          matchTeamsFuzzy(home, rHome) &&
-          matchTeamsFuzzy(away, rAway)
-        );
-      });
-
+      const linked = byId.get(item.review?.id || item.id);
+      const time = item.data.matchInfo.matchTime;
+      const candidates = hasExplicitKickoffDate(time)
+        ? byDay.get(calculateSalesDate(time,item.timestamp).salesDate) || []
+        : reviews;
+      const kickoff = snapshotKickoff(item.data);
+      const matches = linked ? [] : candidates.filter(r =>
+        matchTeamsFuzzy(home,r.matchData.matchInfo.homeTeam) &&
+        matchTeamsFuzzy(away,r.matchData.matchInfo.awayTeam) &&
+        (kickoff === undefined || snapshotKickoff(r.matchData) === kickoff)
+      );
+      const matchedReview = linked || (matches.length === 1 ? matches[0] : undefined);
       if (matchedReview) {
         return {
           ...item,
@@ -208,7 +209,7 @@ function loadUserSavedQueue(activeRaw: string | null | undefined): BatchMatchIte
     try {
       const saved = key === QUEUE_STORAGE_KEY ? activeRaw : localStorage.getItem(key);
       if (saved) {
-        const parsed = JSON.parse(saved);
+        const parsed = JSON.parse(decodeArchiveJson(saved));
         // An intentionally emptied active queue must stay empty, not be refilled from older keys.
         if (key === QUEUE_STORAGE_KEY && Array.isArray(parsed) && parsed.length === 0) return [];
         if (Array.isArray(parsed) && parsed.length > 0) {
@@ -276,7 +277,7 @@ export default function App() {
     let raw: string | null | undefined;
     try { raw = localStorage.getItem(QUEUE_STORAGE_KEY); } catch { /* Storage is unavailable. */ }
     const queue = loadUserSavedQueue(raw);
-    return { queue, writer: createQueueWriter(queue, raw) };
+    return { queue, writer: createQueueWriter(queue, raw), restoreDay:raw===null && !queue.length };
   });
   const [batchQueue, setBatchQueue] = useState(initialWorkspace.queue);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
@@ -303,8 +304,8 @@ export default function App() {
   });
 
   // Persistent Active Tab
-  const [v7Text, setV7Text] = useState('');
-  const [v7Day,setV7Day] = useState('');
+  const workspace = useTitanWorkspace();
+  const { day:v7Day, setDay:setV7Day } = workspace;
   const [activeTab, setActiveTab] = useState<'report' | 'calculator' | 'models' | 'batch' | 'review' | 'v7'>(() => {
     try {
       const saved = localStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
@@ -630,6 +631,8 @@ export default function App() {
     setRawAiText(reportAiText);
     setReport(updatedReport);
     setActiveTab('report');
+    setReportMode('single');
+    setAppNotice('截图分析已加入共享队列。V7 定盘需要球探逐家快照。');
 
     // Add to batch queue
     const newItem: BatchMatchItem = {
@@ -672,28 +675,65 @@ export default function App() {
     setReport(firstReport);
   };
 
-  const loadWorkbench = (snapshots:Snapshot[], destination:'batch'|'report' = activeTab==='report'?'report':'batch') => {
-    const queue = latestQueueRef.current.filter(item=>!item.id.startsWith('preset-') && !PRESET_CASES.some(c=>c.id===item.id));
-    const result = importWorkbench(queue,snapshots);
-    const {first,items,added,updated,kept,skipped} = result;
-    if (!first) {
-      setAppNotice('没有可载入的完整盘赔。'+skipped.slice(0,3).join(' · '));
-      return;
+  // Older installations may have only a V7 archive. Never refill an explicitly cleared queue.
+  const restoreDay = useRef(initialWorkspace.restoreDay);
+  useEffect(()=>{
+    if (!restoreDay.current || !workspace.loaded) return;
+    restoreDay.current = false;
+    if (workspace.lastImport || workspace.pending || latestQueueRef.current.length) return;
+    const days = new Set(workspace.entries.map(entry=>entry.snapshot.day));
+    const day = days.has(v7Day) ? v7Day : [...days].sort().at(-1);
+    if (!day) return;
+    const rows = workspace.entries.filter(entry=>entry.snapshot.day===day).map(entry=>entry.snapshot);
+    const result = syncWorkbench(rows);
+    if (result.available) setAppNotice('已从 V7 恢复 '+day+' 的盘赔。'+result.message);
+  },[workspace.loaded]);
+
+  function syncWorkbench(snapshots:Snapshot[]) {
+    const current = latestQueueRef.current;
+    const queue = current.filter(item=>!item.id.startsWith('preset-') && !PRESET_CASES.some(c=>c.id===item.id));
+    const {first,items,added,updated,kept,skipped} = importWorkbench(queue,snapshots);
+    if (first) {
+      if (items !== queue) {
+        latestQueueRef.current = items;
+        setBatchQueue(items);
+      }
+      setImportNotification(null);
+      const chosen = selectedFixture(items,matchData);
+      const keepSelection = chosen && snapshots.some(s=>'titan-'+s.id === chosen.id);
+      const active = keepSelection ? chosen : first;
+      setMatchData(active.data);
+      setRawAiText('');
+      setReport(active.report ?? generateActuarialRuleReport(active.data));
+      setReportMode('single');
+      setCalcMode('single');
     }
-    latestQueueRef.current = items;
-    setBatchQueue(items);
-    setImportNotification(null);
-    setMatchData(first.data);
-    setRawAiText('');
-    setReport(first.report ?? generateActuarialRuleReport(first.data));
-    setReportMode('single');
-    setCalcMode('single');
-    if (activeTab==='v7') setV7Day(snapshots[0]?.day || '');
-    setActiveTab(destination);
-    setAppNotice('旧版独立分析 · 新增 '+added+' 场，更新 '+updated+' 场，沿用原记录 '+kept+' 场。'+
-      (skipped.length?'跳过 '+skipped.length+' 场（'+skipped.slice(0,2).join(' · ')+'）。':'')+
-      '已开赛的补录仅供回放，V7 档案未修改。');
-  };
+    const message = '分析队列新增 '+added+' 场，更新 '+updated+' 场，沿用 '+kept+' 场。'+
+      (skipped.length?'跳过 '+skipped.length+' 场（'+skipped.slice(0,2).join(' · ')+'）。':'');
+    return { available:!!first, message };
+  }
+
+  function loadWorkbench(snapshots:Snapshot[], destination:'batch'|'report' = activeTab==='report'?'report':'batch') {
+    const result = syncWorkbench(snapshots);
+    setAppNotice(result.message);
+    if (result.available) {
+      if (snapshots[0]?.day) setV7Day(snapshots[0].day);
+      setActiveTab(destination);
+    }
+  }
+
+  function selectArchiveDay(day:string) {
+    setV7Day(day);
+    const rows = workspace.entries.filter(entry=>entry.snapshot.day===day).map(entry=>entry.snapshot);
+    setAppNotice(syncWorkbench(rows).message);
+  }
+
+  async function importTitan(batch:TitanImport) {
+    const message = await workspace.saveImport(batch);
+    const result = syncWorkbench([...batch.snapshots,...batch.previews]);
+    setAppNotice(message+'。'+result.message);
+    if (!result.available) setActiveTab('v7');
+  }
 
   // Batch imported callback (Smart Merge with Lock Protection: never overwrites locked/started matches!)
   const handleBatchImported = (matches: FullMatchData[]) => {
@@ -712,18 +752,22 @@ export default function App() {
         PRESET_CASES.some((c) => c.id === item.id)
     );
     const updatedQueue = isOnlyPresets ? [] : [...prevQueue];
+    let firstIndex = -1;
 
     for (const m of matches) {
       const home = m.matchInfo.homeTeam.trim();
       const away = m.matchInfo.awayTeam.trim();
-      const existingIndex = updatedQueue.findIndex(
-        (item) =>
-          ((item.data.matchInfo.homeTeam.trim() === home && item.data.matchInfo.awayTeam.trim() === away) ||
-           (matchTeamsFuzzy(item.data.matchInfo.homeTeam, home) && matchTeamsFuzzy(item.data.matchInfo.awayTeam, away))) &&
-          !(hasExplicitKickoffDate(m.matchInfo.matchTime) && hasExplicitKickoffDate(item.data.matchInfo.matchTime) &&
-            calculateSalesDate(m.matchInfo.matchTime).salesDate !== calculateSalesDate(item.data.matchInfo.matchTime, item.timestamp).salesDate)
-      );
+      const incomingKickoff = snapshotKickoff(m);
+      const existingIndex = updatedQueue.findIndex(item => {
+        const info = item.data.matchInfo;
+        if (!matchTeamsFuzzy(info.homeTeam,home) || !matchTeamsFuzzy(info.awayTeam,away)) return false;
+        const kickoff = snapshotKickoff(item.data);
+        if (incomingKickoff !== undefined && kickoff !== undefined) return incomingKickoff === kickoff;
+        return !hasExplicitKickoffDate(m.matchInfo.matchTime) || !hasExplicitKickoffDate(info.matchTime) ||
+          calculateSalesDate(m.matchInfo.matchTime).salesDate === calculateSalesDate(info.matchTime,item.timestamp).salesDate;
+      });
 
+      if (firstIndex < 0) firstIndex = existingIndex >= 0 ? existingIndex : updatedQueue.length;
       if (existingIndex >= 0) {
         let existing = updatedQueue[existingIndex];
         const kickoff = snapshotKickoff(existing.data);
@@ -897,12 +941,16 @@ export default function App() {
       newCount,
     });
 
-    setActiveTab('batch');
+    if (activeTab==='v7') setActiveTab('batch');
+    setReportMode('single');
+    setCalcMode('single');
+    setAppNotice('分析队列新增 '+newCount+' 场，更新 '+updatedCount+' 场，保留 '+protectedCount+' 场。V7 定盘需要球探逐家快照。');
 
-    // Also populate the first imported match into active view
-    if (matches[0]) {
-      setMatchData(matches[0]);
-      setReport(generateActuarialRuleReport(matches[0]));
+    // A locked fixture can have different prices from the incoming file.
+    const first = updatedQueue[firstIndex];
+    if (first) {
+      setMatchData(first.data);
+      setReport(first.report ?? generateActuarialRuleReport(first.data));
       setRawAiText('');
     }
   };
@@ -1076,9 +1124,7 @@ export default function App() {
 
   const handleSelectBatchMatch = (match: FullMatchData) => {
     setReportMode('single');
-    setMatchData(match);
-    setRawAiText('');
-    setReport(batchQueue.find(item => item.data === match)?.report || generateActuarialRuleReport(match));
+    handleSelectMatchKeepTab(match);
     setActiveTab('report');
   };
 
@@ -1086,7 +1132,12 @@ export default function App() {
   const handleSelectMatchKeepTab = (match: FullMatchData) => {
     setMatchData(match);
     setRawAiText('');
-    setReport(batchQueue.find(item => item.data === match)?.report || generateActuarialRuleReport(match));
+    const item = selectedFixture(batchQueue,match);
+    setReport(item?.report || generateActuarialRuleReport(match));
+    if (item?.id.startsWith('titan-')) {
+      const source = workspace.entries.find(entry=>'titan-'+entry.snapshot.id===item.id);
+      if (source) setV7Day(source.snapshot.day);
+    }
   };
 
   // Batch analyze all matches in queue and render them
@@ -1112,12 +1163,7 @@ export default function App() {
   );
 
   const activeSelectorValue = (() => {
-    const foundQueue = realQueueMatches.find(b=>b.data === matchData) ?? realQueueMatches.find(
-      (b) =>
-        b.data.matchInfo.matchTime === matchData.matchInfo.matchTime &&
-        b.data.matchInfo.homeTeam === matchData.matchInfo.homeTeam &&
-        b.data.matchInfo.awayTeam === matchData.matchInfo.awayTeam
-    );
+    const foundQueue = selectedFixture(realQueueMatches,matchData);
     if (foundQueue) return `batch-${foundQueue.id}`;
     const foundPreset = PRESET_CASES.find(
       (p) =>
@@ -1133,7 +1179,11 @@ export default function App() {
     if (val.startsWith('batch-')) {
       const matchId = val.replace('batch-', '');
       const item = batchQueue.find((b) => b.id === matchId);
-      if (item) handleSelectMatchKeepTab(item.data);
+      if (item) {
+        handleSelectMatchKeepTab(item.data);
+        setCalcMode('single');
+        setReportMode('single');
+      }
     } else if (val.startsWith('preset-')) {
       const presetId = val.replace('preset-', '');
       const preset = PRESET_CASES.find((p) => p.id === presetId);
@@ -1211,7 +1261,7 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-3 text-xs">
-            <WorkbenchArchive empty={!realQueueMatches.length} preferredDay={v7Day} onImport={loadWorkbench}/>
+            <WorkbenchArchive entries={workspace.entries} loaded={workspace.loaded} empty={!realQueueMatches.length} preferredDay={v7Day} onImport={loadWorkbench}/>
             <button type="button" className="text-teal-300 hover:underline" onClick={() => setActiveTab('v7')}>
               返回 V7 定盘
             </button>
@@ -1231,6 +1281,7 @@ export default function App() {
         </div>
       </div>}
 
+      {workspace.error && <p role="alert" className="p-3 text-sm text-amber-300">{workspace.error}</p>}
       {storageWarning && (
         <div role="alert" className="max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 pt-4">
           <div className="rounded-lg border border-rose-500/40 bg-rose-950/50 px-4 py-2.5 text-xs text-rose-200 flex items-start justify-between gap-3">
@@ -1253,7 +1304,7 @@ export default function App() {
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
         {activeTab === 'v7' && (
           <Suspense fallback={<p className="text-sm text-slate-400">正在读取 V7 档案…</p>}>
-            <V7Desk initialText={v7Text} consume={() => setV7Text('')} day={v7Day} setDay={setV7Day} onWorkbench={loadWorkbench} />
+            <V7Desk workspace={workspace} onSelectDay={selectArchiveDay} onImport={importTitan} queue={batchQueue} onWorkbench={loadWorkbench} />
           </Suspense>
         )}
         {/* SCENARIO 1: FULL-WIDTH WORKSPACE TABS (Batch Matrix, Post-Match Review, Model KB) */}
@@ -1288,10 +1339,9 @@ export default function App() {
                 currentMatch={matchData}
                 currentReport={report}
                 onUpdateQueue={setBatchQueue}
-                onSelectMatch={(m) => {
-                  setMatchData(m);
-                  setReport(generateActuarialRuleReport(m));
-                }}
+                entries={workspace.entries}
+                preferredDay={v7Day}
+                onSelectMatch={handleSelectMatchKeepTab}
               />
             )}
 
@@ -1302,7 +1352,7 @@ export default function App() {
                 currentReport={report}
                 batchQueue={batchQueue}
                 onSelectMatch={handleSelectMatchKeepTab}
-                onNavigateToWorkbench={() => setActiveTab('report')}
+                onNavigateToWorkbench={() => {setReportMode('single');setActiveTab('report');}}
               />
             )}
             </Suspense>
@@ -1346,6 +1396,7 @@ export default function App() {
               {/* Left Column: Data Input and Form (5 cols on lg) - 100% Synchronized with Current Match */}
               <div className="lg:col-span-5 space-y-4">
                 <MatchInputForm
+                  onTitanImport={importTitan}
                   data={matchData}
                   onChange={setMatchData}
                   onSubmit={() => handleAnalyze(matchData)}
@@ -1394,12 +1445,11 @@ export default function App() {
       {/* Attachment Upload & Batch Modal */}
       <AttachmentUploadModal
         isOpen={isUploadModalOpen}
-        defaultTarget={activeTab==='v7'?'v7':activeTab==='report'?'report':'batch'}
-        onWorkbench={loadWorkbench}
+        pending={workspace.pending}
         onClose={() => setIsUploadModalOpen(false)}
         onImageAnalyzed={handleImageAnalyzed}
         onBatchImported={handleBatchImported}
-        onTitanImported={text => { setV7Text(text); setActiveTab('v7'); }}
+        onTitanImported={importTitan}
       />
 
       {/* In-app confirmation modal for resetting to teaching presets */}

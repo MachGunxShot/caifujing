@@ -117,5 +117,6 @@ export function importWorkbench(queue:BatchMatchItem[], snapshots:Snapshot[], no
     }
     if (added+updated===1) first = item;
   }
-  return { items, first, added, updated, kept, skipped };
+  const unchanged = items.length === queue.length && items.every((item,i)=>item===queue[i]);
+  return { items:unchanged ? queue : items, first, added, updated, kept, skipped };
 }

@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parseTitan, readTitanImport, titanLine, type Quote, type Snapshot } from '../src/utils/titanSnapshot';
 import { assessV7, mergeSnapshot } from '../src/utils/coreRulesV7';
+import { selectedFixture, sharedScores } from '../src/utils/sharedFixtures';
+import { importWorkbench } from '../src/utils/titanWorkbench';
+import { buildPostMatchReview } from '../src/utils/experienceStore';
+import { createQueueWriter } from '../src/utils/queuePersistence';
+import { decodeArchiveJson, isCompressedArchive } from '../src/utils/archiveCodec';
 import { ledger, reviewGate, scoreUpdates, settleLine, stats, studyLedger, studySignals } from '../src/utils/v7Ledger';
 
 function sample(): Snapshot {
@@ -17,6 +22,46 @@ function sample(): Snapshot {
   }));
   return {id:'100',home:'主场',away:'客场',day:'2026-01-03',at,kickoff:at+4*3600000,euro,asian,goals,issues:[]};
 }
+
+test('shared queue selection and score previews require the correct fixture and never overwrite results',()=>{
+  const s = sample();
+  const other = {...s, id:'200',kickoff:s.kickoff+86400000,day:'2026-01-04'};
+  const {items} = importWorkbench([], [s,other],s.at);
+  const [item,second] = items;
+  assert.equal(selectedFixture(items,structuredClone(second.data)),second);
+  assert.equal(selectedFixture([item],second.data),undefined);
+  assert.equal(importWorkbench(items,[s],s.at+1000).items,items);
+  const entry = mergeSnapshot(undefined,s);
+  const finished = s.kickoff+7200000;
+  const updates = scoreUpdates([entry],s.day,'T100 1:2',finished).updates;
+  const suggestions = sharedScores(updates,items,s.day,finished);
+  assert.deepEqual(suggestions.review.map(r=>[r.matchedId,r.homeScore,r.awayScore]),[['titan-100',1,2]]);
+  assert.equal(sharedScores(updates,[{...second,id:item.id}],s.day).review.length,0);
+  const review = buildPostMatchReview(item.data,item.report!,3,0);
+  const reviewed = [{...item,review,isReviewed:true}];
+  assert.deepEqual(sharedScores(updates,reviewed,s.day,finished),{v7:'',review:[]});
+  assert.equal(sharedScores([entry],reviewed,s.day,s.at).v7,'');
+  const wrongFixture = {...review,matchData:second.data};
+  assert.equal(sharedScores([entry],[{...item,review:wrongFixture,isReviewed:true}],s.day,finished).v7,'');
+  const text = sharedScores([entry],reviewed,s.day,finished).v7;
+  assert.deepEqual(scoreUpdates([entry],s.day,text,finished).updates[0].score,[3,0]);
+  assert.equal(entry.score,undefined);
+});
+
+test('large workspaces restore from compressed storage and protect a newer write',()=>{
+  const s = sample();
+  const {items} = importWorkbench([], [s],s.at);
+  const large = Array.from({length:120},(_,i)=>({...items[0],id:String(i)}));
+  let stored:string|null = null;
+  const storage = {getItem:()=>stored, setItem:(_key:string,value:string)=>{stored=value;}};
+  const writer = createQueueWriter([],null);
+  const raw = writer.save(storage,large)!;
+  assert.ok(isCompressedArchive(raw));
+  assert.equal(decodeArchiveJson(raw),JSON.stringify(large));
+  const restored = createQueueWriter(large,raw);
+  restored.save(storage,items);
+  assert.throws(()=>writer.save(storage,[]),/最新版本/);
+});
 
 test('study groups keep both dual legs, count shared euro picks once and follow score corrections',()=>{
   const s = sample();
