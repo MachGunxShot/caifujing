@@ -89,8 +89,9 @@ export const ActuarialReport: React.FC<ActuarialReportProps> = ({
   }, [batchQueue]);
 
   const currentBatchItem = useMemo(() => {
-    return batchQueue.find(
+    return batchQueue.find(b=>b.data===matchData) ?? batchQueue.find(
       (b) =>
+        b.data.matchInfo.matchTime === matchData.matchInfo.matchTime &&
         b.data.matchInfo.homeTeam === matchData.matchInfo.homeTeam &&
         b.data.matchInfo.awayTeam === matchData.matchInfo.awayTeam
     );

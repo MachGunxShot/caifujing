@@ -176,6 +176,7 @@ export interface PredictionSnapshot {
 
 export interface BatchMatchItem {
   id: string;
+  titanAt?: number;
   sourceName?: string;
   data: FullMatchData;
   report?: AnalysisReportResult;

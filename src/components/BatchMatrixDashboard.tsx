@@ -1132,9 +1132,9 @@ export const BatchMatrixDashboard: React.FC<BatchMatrixDashboardProps> = ({
           <Layers className="w-7 h-7" />
         </div>
         <div className="space-y-1">
-          <h3 className="text-sm font-bold text-white">批量决策队列池为空</h3>
+          <h3 className="text-sm font-bold text-white">批量矩阵 · 添加比赛</h3>
           <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
-            您可以点击“上传附件”上传赔率截图、导入快照文件或粘贴多场比赛。导入后支持一键批量测谎输出：推荐星级、胜平负首选、让球首选、大小球首选与参考比分！
+            已在 V7 导入过比赛？在上方选择销售日即可载入。也可以直接导入球探 MD、JSON 或截图，三维测谎与批量矩阵共用这份队列。
           </p>
         </div>
         <div className="flex items-center justify-center gap-3 flex-wrap">
@@ -1144,7 +1144,7 @@ export const BatchMatrixDashboard: React.FC<BatchMatrixDashboardProps> = ({
             className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold text-xs rounded-lg shadow-lg inline-flex items-center gap-1.5 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            <span>立即上传截图或导入批量文件</span>
+            <span>导入球探文件或截图</span>
           </button>
           {onImportQueue && (
             <button

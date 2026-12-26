@@ -129,7 +129,7 @@ const reviewShape: Shape = {
 
 const itemShape: Shape = {
   id: 'nonempty', data: matchShape, status: 'text', timestamp: 'number',
-  'marketRecordedAt?': 'number', 'predictionSnapshot?': predictionShape,
+  'marketRecordedAt?': 'number', 'titanAt?': 'number', 'predictionSnapshot?': predictionShape,
   ...fields('text', 'sourceName? rawAiText? lockedAt? lockedReason? finalScore?'),
   ...fields('boolean', 'isLocked? isReviewed?'), 'report?': reportShape, 'review?': reviewShape,
   'earlyDataSnapshot?': matchShape, 'earlyReportSnapshot?': reportShape, 'confidenceShift?': shiftShape,

@@ -136,9 +136,15 @@ function Fixture({ entry }: { entry: Entry }) {
   </article>;
 }
 
-export default function V7Desk({ initialText, consume }: { initialText:string; consume:()=>void }) {
+type DeskProps = {
+  initialText:string;
+  consume:()=>void;
+  day:string;
+  setDay:(day:string)=>void;
+  onWorkbench:(snapshots:Snapshot[],target:'report'|'batch')=>void;
+};
+export default function V7Desk({ initialText, consume, day, setDay, onWorkbench }: DeskProps) {
   const [entries,setEntries] = useState<Entry[]>([]);
-  const [day,setDay] = useState('');
   const [message,setMessage] = useState('');
   const [pending,setPending] = useState(false);
   const [input,setInput] = useState('');
@@ -147,7 +153,7 @@ export default function V7Desk({ initialText, consume }: { initialText:string; c
   const [oddsPreview,setOddsPreview] = useState<Snapshot[]>([]);
   const [limit,setLimit] = useState(30);
   const days = useMemo(() => [...new Set(entries.map(e => e.snapshot.day))].sort().reverse(),[entries]);
-  const selected = day || days[0] || '';
+  const selected = days.includes(day) ? day : days[0] || '';
   const rows = useMemo(() => entries.filter(e => e.snapshot.day === selected)
     .sort((a,b) => a.decision.section - b.decision.section || a.snapshot.kickoff - b.snapshot.kickoff),[entries,selected]);
   const totals = useMemo(() => ledger(entries),[entries]);
@@ -263,7 +269,10 @@ export default function V7Desk({ initialText, consume }: { initialText:string; c
         placeholder={mode === 'snapshot'?'也可粘贴球探快照原文':'每行一场，例如 T3120478 2:1'} onChange={e=>{setInput(e.target.value);setPreview([]);setOddsPreview([]);setMessage('');}}/>
       {message && <p role="status" className="text-sm text-amber-300">{message}</p>}
       {!!oddsPreview.length && <div className="space-y-2">
-        <h2 className="text-sm font-semibold text-amber-300">仅查看原始报价 · {oddsPreview.length} 场不定盘、不入账</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-amber-300">原始报价 · {oddsPreview.length} 场不参与 V7 定盘和入账</h2>
+          <button className={button} onClick={()=>onWorkbench(oddsPreview,'batch')}>用旧版分析预览场次</button>
+        </div>
         {oddsPreview.slice(0,previewLimit).map(s=><OddsPreview key={s.id} snapshot={s}/>)}
         {oddsPreview.length>previewLimit && <button className={button} onClick={()=>setPreviewLimit(previewLimit+30)}>查看更多报价</button>}
       </div>}
@@ -273,6 +282,14 @@ export default function V7Desk({ initialText, consume }: { initialText:string; c
         <button disabled={pending} className={button} onClick={confirmScores}>确认 90 分钟比分并核销全部 {preview.length} 场</button>
       </div>}
     </section>
+    {!!rows.length && <div className="flex flex-wrap items-center gap-2 rounded-xl border border-teal-900/60 bg-teal-950/20 p-3 text-xs">
+      <div className="mr-auto">
+        <h2 className="font-semibold text-teal-300">旧版工作台 · {selected}</h2>
+        <p className="mt-1 text-slate-400">复制当日盘赔到旧版队列，按旧版规则独立分析。比分、定盘和盈亏留在 V7。</p>
+      </div>
+      <button disabled={pending} className={button} onClick={()=>onWorkbench(rows.map(e=>e.snapshot),'report')}>三维测谎</button>
+      <button disabled={pending} className={button} onClick={()=>onWorkbench(rows.map(e=>e.snapshot),'batch')}>批量矩阵</button>
+    </div>}
     <div className="flex flex-wrap justify-between gap-2 text-sm">
       <h2 className="font-semibold">{all?'V7 累计':'本销售日'} · 已核销 {books.settled} 场</h2>
       <button className="text-teal-300" onClick={()=>setAll(!all)}>{all?'查看当日账':'查看累计账'}</button>

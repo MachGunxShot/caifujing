@@ -40,6 +40,9 @@ const ModelKnowledgeBase = lazy(() => import('./components/ModelKnowledgeBase').
 
 import { createQueueWriter, isQuotaExceededError, QUEUE_STORAGE_KEY } from './utils/queuePersistence';
 import { hasVerifiedSnapshot, sealQueuePrediction, snapshotKickoff } from './utils/predictionSnapshot';
+import { WorkbenchArchive } from './components/WorkbenchArchive';
+import { importWorkbench } from './utils/titanWorkbench';
+import type { Snapshot } from './utils/titanSnapshot';
 const WORKSPACE_BACKUP_KEY = 'fortune_actuary_user_workspace';
 const MATCH_STORAGE_KEY = 'fortune_actuary_current_match_v2';
 const REPORT_STORAGE_KEY = 'fortune_actuary_current_report_v2';
@@ -301,6 +304,7 @@ export default function App() {
 
   // Persistent Active Tab
   const [v7Text, setV7Text] = useState('');
+  const [v7Day,setV7Day] = useState('');
   const [activeTab, setActiveTab] = useState<'report' | 'calculator' | 'models' | 'batch' | 'review' | 'v7'>(() => {
     try {
       const saved = localStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
@@ -666,6 +670,29 @@ export default function App() {
     setBatchQueue(imported);
     setMatchData(first.data);
     setReport(firstReport);
+  };
+
+  const loadWorkbench = (snapshots:Snapshot[], destination:'batch'|'report' = activeTab==='report'?'report':'batch') => {
+    const queue = latestQueueRef.current.filter(item=>!item.id.startsWith('preset-') && !PRESET_CASES.some(c=>c.id===item.id));
+    const result = importWorkbench(queue,snapshots);
+    const {first,items,added,updated,kept,skipped} = result;
+    if (!first) {
+      setAppNotice('没有可载入的完整盘赔。'+skipped.slice(0,3).join(' · '));
+      return;
+    }
+    latestQueueRef.current = items;
+    setBatchQueue(items);
+    setImportNotification(null);
+    setMatchData(first.data);
+    setRawAiText('');
+    setReport(first.report ?? generateActuarialRuleReport(first.data));
+    setReportMode('single');
+    setCalcMode('single');
+    if (activeTab==='v7') setV7Day(snapshots[0]?.day || '');
+    setActiveTab(destination);
+    setAppNotice('旧版独立分析 · 新增 '+added+' 场，更新 '+updated+' 场，沿用原记录 '+kept+' 场。'+
+      (skipped.length?'跳过 '+skipped.length+' 场（'+skipped.slice(0,2).join(' · ')+'）。':'')+
+      '已开赛的补录仅供回放，V7 档案未修改。');
   };
 
   // Batch imported callback (Smart Merge with Lock Protection: never overwrites locked/started matches!)
@@ -1048,6 +1075,7 @@ export default function App() {
   };
 
   const handleSelectBatchMatch = (match: FullMatchData) => {
+    setReportMode('single');
     setMatchData(match);
     setRawAiText('');
     setReport(batchQueue.find(item => item.data === match)?.report || generateActuarialRuleReport(match));
@@ -1084,8 +1112,9 @@ export default function App() {
   );
 
   const activeSelectorValue = (() => {
-    const foundQueue = realQueueMatches.find(
+    const foundQueue = realQueueMatches.find(b=>b.data === matchData) ?? realQueueMatches.find(
       (b) =>
+        b.data.matchInfo.matchTime === matchData.matchInfo.matchTime &&
         b.data.matchInfo.homeTeam === matchData.matchInfo.homeTeam &&
         b.data.matchInfo.awayTeam === matchData.matchInfo.awayTeam
     );
@@ -1148,7 +1177,7 @@ export default function App() {
                   <optgroup label={`实战队列 (${realQueueMatches.length} 场)`}>
                     {realQueueMatches.map((item, idx) => (
                       <option key={item.id} value={`batch-${item.id}`}>
-                        #{idx + 1} {item.data.matchInfo.homeTeam} vs {item.data.matchInfo.awayTeam} ({item.data.matchInfo.league || '常规'})
+                        #{idx + 1} {item.data.matchInfo.homeTeam} vs {item.data.matchInfo.awayTeam} · {item.data.matchInfo.matchTime || item.data.matchInfo.league || '常规'}
                       </option>
                     ))}
                   </optgroup>
@@ -1164,7 +1193,7 @@ export default function App() {
               <ChevronDown className="w-3.5 h-3.5 text-slate-400 pointer-events-none absolute right-2 top-1/2 -translate-y-1/2" />
             </div>
 
-            {matchData.matchInfo.homeTeam && matchData.matchInfo.awayTeam && (
+            {(activeTab!=='batch' || !!realQueueMatches.length) && matchData.matchInfo.homeTeam && matchData.matchInfo.awayTeam && (
               <div className="hidden md:flex items-center gap-2 text-xs text-slate-400 truncate">
                 <span className="text-slate-300 font-medium">
                   {matchData.matchInfo.homeTeam} vs {matchData.matchInfo.awayTeam}
@@ -1181,9 +1210,10 @@ export default function App() {
             )}
           </div>
 
-          <div className="flex items-center gap-4 text-xs shrink-0">
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <WorkbenchArchive empty={!realQueueMatches.length} preferredDay={v7Day} onImport={loadWorkbench}/>
             <button type="button" className="text-teal-300 hover:underline" onClick={() => setActiveTab('v7')}>
-              旧版档案独立 · 前往 V7
+              返回 V7 定盘
             </button>
             <span className="hidden sm:inline text-slate-500 font-mono">
               队列 {batchQueue.length} 场
@@ -1223,7 +1253,7 @@ export default function App() {
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
         {activeTab === 'v7' && (
           <Suspense fallback={<p className="text-sm text-slate-400">正在读取 V7 档案…</p>}>
-            <V7Desk initialText={v7Text} consume={() => setV7Text('')} />
+            <V7Desk initialText={v7Text} consume={() => setV7Text('')} day={v7Day} setDay={setV7Day} onWorkbench={loadWorkbench} />
           </Suspense>
         )}
         {/* SCENARIO 1: FULL-WIDTH WORKSPACE TABS (Batch Matrix, Post-Match Review, Model KB) */}
@@ -1364,6 +1394,8 @@ export default function App() {
       {/* Attachment Upload & Batch Modal */}
       <AttachmentUploadModal
         isOpen={isUploadModalOpen}
+        defaultTarget={activeTab==='v7'?'v7':activeTab==='report'?'report':'batch'}
+        onWorkbench={loadWorkbench}
         onClose={() => setIsUploadModalOpen(false)}
         onImageAnalyzed={handleImageAnalyzed}
         onBatchImported={handleBatchImported}
