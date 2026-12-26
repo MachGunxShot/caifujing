@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parseTitan, readTitanImport, titanLine, type Quote, type Snapshot } from '../src/utils/titanSnapshot';
 import { assessV7, mergeSnapshot } from '../src/utils/coreRulesV7';
-import { ledger, reviewGate, scoreUpdates, settleLine, stats } from '../src/utils/v7Ledger';
+import { ledger, reviewGate, scoreUpdates, settleLine, stats, studyLedger, studySignals } from '../src/utils/v7Ledger';
 
 function sample(): Snapshot {
   const at = Date.parse('2026-01-03T12:00:00+08:00');
@@ -17,6 +17,81 @@ function sample(): Snapshot {
   }));
   return {id:'100',home:'主场',away:'客场',day:'2026-01-03',at,kickoff:at+4*3600000,euro,asian,goals,issues:[]};
 }
+
+test('study groups keep both dual legs, count shared euro picks once and follow score corrections',()=>{
+  const s = sample();
+  s.day = '2026-12-25';
+  for (const q of s.euro) {
+    q.probability = [15,25,60];
+    q.open = [6,4,1.8];
+    q.now = [6,4,1.75];
+  }
+  for (const q of s.asian) q.open[1] = q.now[1] = -1;
+  const e = mergeSnapshot(undefined,s);
+  const pending = studyLedger(ledger([e]).samples,'new');
+  assert.deepEqual(pending.pending,{away:1,dual:1,falling:0});
+  assert.equal(stats(pending.union).stake,0);
+  const settle = (text:string)=>scoreUpdates([e],s.day,text,s.kickoff+7200000).updates;
+  const first = settle('T100 0:3\nT100 0:3');
+  const home = mergeSnapshot(undefined,{...sample(),id:'101',day:'2026-12-24'});
+  home.score = [1,3];
+  const book = ledger([...first,home]);
+  const fresh = studyLedger(book.samples,'new');
+  assert.deepEqual(fresh.away,{wins:1,losses:0,pushes:0,profit:0.75});
+  assert.deepEqual(fresh.dual,fresh.away);
+  assert.deepEqual(fresh.union,fresh.away);
+  assert.equal(fresh.overlap,1);
+  assert.equal(fresh.dualOver.pushes,1);
+  assert.equal(studyLedger(book.samples,'history').dual.losses,1);
+  assert.equal(studyLedger(book.samples,'all').dualOver.wins,1);
+  assert.deepEqual(book.euro,{wins:1,losses:1,pushes:0,profit:-0.25});
+  assert.equal(book.observations.length,4);
+  const corrected = scoreUpdates(first,s.day,'T100 1:0',s.kickoff+7200000).updates;
+  const revised = studyLedger(ledger(corrected).samples,'new');
+  assert.deepEqual(revised.union,{wins:0,losses:1,pushes:0,profit:-1});
+  assert.equal(revised.dualOver.losses,1);
+  for (const q of s.euro) q.probability = [10,20,70];
+  assert.equal(studySignals(mergeSnapshot(undefined,s))?.away,false);
+});
+
+test('falling totals require a drop, no rises and locked main water ≤0.86, never book a real over',()=>{
+  function fixture(line:number, water=0.86) {
+    const s = sample();
+    for (const q of s.goals) {
+      q.open[1] = line;
+      q.now = [water,line,0.9];
+    }
+    s.goals[0].open[1] += 0.25;
+    return s;
+  }
+  const check = (s:Snapshot)=>studySignals(mergeSnapshot(undefined,s));
+  const flat = fixture(3);
+  flat.goals[0].open[1] = 3;
+  assert.equal(check(flat),null);
+  const mixed = fixture(3);
+  mixed.goals[1].open[1] = 2.75;
+  assert.equal(check(mixed),null);
+  assert.equal(check(fixture(3,0.87)),null);
+  assert.equal(check({...fixture(3),issues:['缺项']}),null);
+  assert.equal(check({...fixture(3),kickoff:sample().at+7*3600000}),null);
+  const entries = [2.75,3.25,3,3.5].map((line,i)=>{
+    const s = fixture(line);
+    s.goals[1].open = s.goals[1].now = [1.1,line+0.5,0.9];
+    const e = mergeSnapshot(undefined,{...s,id:String(i)});
+    if (i<3) e.score = [2,1];
+    return e;
+  });
+  const before = structuredClone(entries);
+  const book = ledger(entries);
+  const study = studyLedger(book.samples,'all');
+  assert.equal(study.pending.falling,1);
+  assert.deepEqual(study.rows.map(r=>r.simulated),[0.43,-0.5,0,null]);
+  assert.equal(stats(study.falling).hit,0.5);
+  assert.equal(stats(study.falling).stake,3);
+  assert.equal(stats(book.over).stake,0);
+  assert.equal(stats(book.skippedOver).stake,0);
+  assert.deepEqual(entries,before);
+});
 
 test('Titan percentages and signed split lines, main rows only, no imputed probabilities', () => {
   assert.equal(titanLine('-0.5/1'),-0.75);

@@ -43,14 +43,64 @@ function record(track: Track, net: number | null) {
   track.profit += net;
 }
 
+// The audit used results through this sales day. Keep subsequent validation separate.
+export const auditThrough = '2026-12-24';
+
+export function studySignals({ decision:d, snapshot }: Entry) {
+  if (!d.market) return null;
+  const away = d.section === 1 && d.pick === 2;
+  const dual = d.pick !== null && d.over;
+  const falling = !d.over && d.rising === 0 && d.overWater <= 0.86 &&
+    snapshot.goals.some(q => q.now[1] < q.open[1]);
+  return away || dual || falling ? { away, dual, falling } : null;
+}
+
+function studyRow(entry: Entry, result: ReturnType<typeof settleEntry>) {
+  const flags = studySignals(entry);
+  const { decision:d, score } = entry;
+  if (!flags || !d.market) return null;
+  const simulated = flags.falling && score ? settleLine(score[0]+score[1]-d.total,d.overWater) : null;
+  return { ...flags, entry, euro:result?.euro ?? null, over:result?.over ?? null, simulated };
+}
+
+type StudyRow = NonNullable<ReturnType<typeof studyRow>>;
+export type StudyRange = 'new' | 'history' | 'all';
+
+export function studyLedger(samples: StudyRow[], range: StudyRange) {
+  const away = empty(), dual = empty(), dualOver = empty(), falling = empty(), union = empty();
+  const rows = samples.filter(({entry}) => range === 'all' || (entry.snapshot.day > auditThrough) === (range === 'new'));
+  let overlap = 0;
+  const pending = { away:0, dual:0, falling:0 };
+  for (const row of rows) {
+    if (!row.entry.score) {
+      if (row.away) pending.away++;
+      if (row.dual) pending.dual++;
+      if (row.falling) pending.falling++;
+      continue;
+    }
+    if (row.away) record(away,row.euro);
+    if (row.dual) {
+      record(dual,row.euro);
+      record(dualOver,row.over);
+    }
+    if (row.away && row.dual) overlap++;
+    if (row.away || row.dual) record(union,row.euro);
+    if (row.falling) record(falling,row.simulated);
+  }
+  return { away, dual, dualOver, falling, union, overlap, pending, rows };
+}
+
 export function ledger(entries: Entry[]) {
   const euro = empty(), over = empty(), reference = empty(), skippedEuro = empty(), skippedOver = empty();
   const observations = [empty(),empty(),empty(),empty()];
+  const samples: StudyRow[] = [];
   const days = new Set<string>();
   let settled = 0, violations = 0, variance = 0;
   for (const entry of entries) {
     const result = settleEntry(entry);
     const d = entry.decision;
+    const sample = studyRow(entry,result);
+    if (sample) samples.push(sample);
     if (!result || !d.market) continue;
     settled++;
     days.add(entry.snapshot.day);
@@ -65,7 +115,7 @@ export function ledger(entries: Entry[]) {
       if (enabled) record(observations[i], i === 2 ? result.missedOver : i === 0 ? result.missedEuro : result.euro);
     });
   }
-  return { euro, over, reference, skippedEuro, skippedOver, observations, settled, days:days.size,
+  return { euro, over, reference, skippedEuro, skippedOver, observations, samples, settled, days:days.size,
     eligible:days.size >= 3 && settled >= 60, violations, variance };
 }
 

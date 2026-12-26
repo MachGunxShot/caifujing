@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { FileUp, ClipboardCheck } from 'lucide-react';
 import { readTitanImport, type Snapshot } from '../utils/titanSnapshot';
 import { outcomes, sections, summary, watches, type Entry } from '../utils/coreRulesV7';
-import { ledger, mergeBatch, reviewGate, scoreUpdates, settleEntry, stats, type Track } from '../utils/v7Ledger';
+import { auditThrough, ledger, mergeBatch, reviewGate, scoreUpdates, settleEntry, stats, studyLedger, studySignals, type StudyRange, type Track } from '../utils/v7Ledger';
 import { v7Archive } from '../utils/v7Archive';
 
 const button = 'rounded-lg border border-slate-700 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-40 cursor-pointer';
@@ -21,6 +21,79 @@ function Balance({ title, track }: { title:string; track:Track }) {
   </div>;
 }
 
+const studyNames = { away:'四星客胜', dual:'双信号', falling:'零升档低水大球' };
+const studyKeys = ['away','dual','falling'] as const;
+const ranges = { new:'新增', history:'历史', all:'全部' };
+const skipEffect = (profit:number) => profit > 0 ? '少赚 ' + unit(profit) : '净省 ' + unit(-profit);
+const studyLabel = (flags:Record<keyof typeof studyNames,boolean>) =>
+  studyKeys.filter(key=>flags[key]).map(key=>studyNames[key]).join(' · ');
+
+function StudyPanel({ samples, day }: { samples:ReturnType<typeof ledger>['samples']; day:string | null }) {
+  const [range,setRange] = useState<StudyRange>('new');
+  const [expanded,setExpanded] = useState(false);
+  const [filter,setFilter] = useState<keyof typeof studyNames | 'all'>('all');
+  const [limit,setLimit] = useState(20);
+  const active = day === null ? range : day > auditThrough ? 'new' : 'history';
+  const book = useMemo(()=>studyLedger(samples,active),[samples,active]);
+  const rows = useMemo(()=>expanded ? book.rows.filter(row=>filter === 'all' || row[filter])
+    .sort((a,b)=>b.entry.snapshot.kickoff-a.entry.snapshot.kickoff) : [],[book,filter,expanded]);
+  const dual = stats(book.dualOver);
+  const union = stats(book.union);
+  return <section className={panel + ' space-y-3 text-xs leading-5'}>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 className="text-sm font-semibold">三组观察 · {day === null ? '累计' : day ? day+' · '+ranges[active] : '当日'} <span className="ml-1 text-xs font-normal text-amber-300">不影响 V7 定盘和正式盈亏</span></h2>
+      {day === null && <div className="flex rounded-lg bg-slate-950 p-1">
+        {(['new','history','all'] as const).map(key=><button key={key} aria-pressed={range===key}
+          className={'cursor-pointer rounded-md px-3 py-1 ' + (range===key?'bg-teal-900 text-teal-100':'text-slate-400 hover:text-white')}
+          onClick={()=>{setRange(key);setLimit(20);}}>{ranges[key]}</button>)}
+      </div>}
+    </div>
+    <p className="text-slate-400">按本机档案的销售日划分，历史截至 {auditThrough}，之后计入新增。锁单后标记，核销后统计。每笔 1u，走水只计入 ROI 分母。</p>
+    <div className="grid gap-3 md:grid-cols-3">
+      {studyKeys.map(key=>{
+        const t = book[key], value = stats(t);
+        return <div key={key} className="rounded-lg bg-slate-950/70 p-3 tabular-nums">
+          <h3 className="flex flex-wrap justify-between gap-1 font-semibold text-teal-300">
+            {studyNames[key]}<span className="font-normal text-slate-400">{value.stake} 已结 · {book.pending[key]} 待结</span>
+          </h3>
+          <p className="text-slate-400">{key==='away'?'常规四星区选客胜':key==='dual'?'同场选胜平负和大球，主看胜平负':'至少一家降档，主盘大球均水 ≤ 0.86'}</p>
+          <p className="mt-2">{key==='falling'?'模拟追大':'胜平负'} · {t.wins} 中 / {t.losses} 失 / {t.pushes} 走</p>
+          <p className="my-1 flex flex-wrap items-baseline gap-x-3">
+            <strong className="text-lg">{pct(value.hit)}</strong>
+            <span className={t.profit<0?'text-rose-300':'text-teal-300'}>{unit(t.profit)} · ROI {pct(value.roi)}</span>
+          </p>
+          {key!=='falling' && <p className="text-slate-300">若跳过胜平负 · 避黑 {t.losses} / 误杀 {t.wins} · {skipEffect(t.profit)}</p>}
+          {key==='dual' && <p className="text-slate-400">同场大球 {book.dualOver.wins}/{dual.count} · {pct(dual.hit)} · {unit(book.dualOver.profit)} · 走 {book.dualOver.pushes}</p>}
+          {key==='falling' && <p className="text-slate-400">只模拟正式跳过的大球，按锁单主盘和均水结算。</p>}
+        </div>;
+      })}
+    </div>
+    <p>前两组已结胜平负重叠 {book.overlap} 场，去重后 {union.stake} 笔 · {pct(union.hit)} · {unit(book.union.profit)} · 若都跳过{skipEffect(book.union.profit)}</p>
+    <details className="border-t border-slate-800 pt-2" onToggle={e=>setExpanded(e.currentTarget.open)}>
+      <summary className="cursor-pointer text-teal-300">观察明细 · {book.rows.length} 场（含待结）</summary>
+      <select aria-label="筛选观察组" className={button + ' my-2 bg-slate-900'} value={filter}
+        onChange={e=>{setFilter(e.target.value as typeof filter);setLimit(20);}}>
+        <option value="all">所有观察组</option>
+        {studyKeys.map(key=><option key={key} value={key}>{studyNames[key]}</option>)}
+      </select>
+      {!rows.length && <p className="text-slate-400">当前范围暂无符合条件的场次。</p>}
+      {rows.slice(0,limit).map(row=>{
+        const {snapshot:s,decision:d,score} = row.entry;
+        const goals = row.simulated ?? row.over;
+        return <div key={s.id} className="flex flex-wrap justify-between gap-x-3 border-t border-slate-800 py-2">
+          <div>{s.day} · T{s.id} · {s.home} {score?.join(' : ') || 'vs'} {s.away}
+            <p className="text-slate-400">{studyLabel(row)}</p></div>
+          <div className="tabular-nums">
+            {(row.away || row.dual) && d.market && d.pick!=null && <p>{outcomes[d.pick]} @ {d.market[d.pick].price.toFixed(3)} · {row.euro==null?'待结':unit(row.euro)}</p>}
+            {(row.dual || row.falling) && d.market && <p>{row.falling?'模拟大':'大'} {d.total} @ {d.overWater.toFixed(3)} · {goals==null?'待结':unit(goals)}</p>}
+          </div>
+        </div>;
+      })}
+      {rows.length>limit && <button className={button} onClick={()=>setLimit(limit+20)}>查看更多（{limit}/{rows.length}）</button>}
+    </details>
+  </section>;
+}
+
 function OddsPreview({ snapshot:s }: { snapshot:Snapshot }) {
   const average = (key:'open'|'now',i:number) =>
     (s.euro.reduce((sum,row) => sum+row[key][i],0)/s.euro.length).toFixed(3);
@@ -35,6 +108,7 @@ function OddsPreview({ snapshot:s }: { snapshot:Snapshot }) {
 function Fixture({ entry }: { entry: Entry }) {
   const { snapshot:s, decision:d, score, note } = entry;
   const result = settleEntry(entry);
+  const signals = studySignals(entry);
   const net = (n?: number | null) => n == null ? '' : ' · ' + unit(n);
   return <article className={panel + ' space-y-2 text-sm break-words'}>
     <div className="flex flex-wrap items-center justify-between gap-1">
@@ -47,6 +121,7 @@ function Fixture({ entry }: { entry: Entry }) {
       <p><span className="text-slate-400">亚指滤网　</span>{d.block || '实盘休眠'} · {d.startLine} → {d.line}
         {d.reference && ' · 同源参考 ' + (d.side === 0 ? s.home : s.away) + ' 让 ' + Math.abs(d.line) + ' @ ' + d.water.toFixed(3)}{net(result?.reference)}</p>
       <p><span className="text-slate-400">大小球 A　</span>{d.over ? '大 ' + d.total : '跳过'} · 升档 {d.rising}/{s.goals.length} · 大球均水 {d.overWater.toFixed(3)}{net(result?.over)}</p>
+      {signals && <p className="text-xs text-teal-300">仅观察 · {studyLabel(signals)}</p>}
       <details className="text-xs leading-6 text-slate-400">
         <summary className="cursor-pointer text-teal-300">核验明细 · {clock(s.at)} 快照 · {note}</summary>
         {d.market.map((t,i) => <p key={i}>{outcomes[i]} {t.probability.toFixed(2)}% · {t.open.toFixed(3)} → {t.price.toFixed(3)} · 降 / 平 / 升 {t.down} / {t.flat} / {t.up}</p>)}
@@ -206,6 +281,7 @@ export default function V7Desk({ initialText, consume }: { initialText:string; c
       <Balance title="胜平负 · 实盘" track={books.euro}/><Balance title="大小球 A · 实盘" track={books.over}/>
       <Balance title="亚指休眠 · 仅参考" track={books.reference}/>
     </div>
+    <StudyPanel samples={books.samples} day={all?null:selected}/>
     <details className={panel + ' text-xs leading-6 text-slate-300'}>
       <summary className="cursor-pointer font-semibold">周期复审 · {totals.settled}/60 场 · {totals.days}/3 个销售日 · {totals.eligible?'可双向校验':'冻结观察中'}</summary>
       <p>胜率剔除走水，ROI 按全部下注笔数计算。半赢、半输按半注盈亏。违纪黑单 {books.violations} 场 · 方差黑单 {books.variance} 场。</p>
